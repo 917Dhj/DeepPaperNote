@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "deeppapernote",
+  "displayName": "DeepPaperNote",
+  "version": "3.0.0",
+  "description": "Turn one research paper into an evidence-first Obsidian deep-reading note, with research memory, wiki organization, and glossary skills.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Generate a deep-reading note for this paper.",
+    "Build my research memory from the papers in my vault.",
+    "Organize my paper library and domain folders."
+  ],
+  "author": {
+    "name": "917Dhj",
+    "url": "https://github.com/917Dhj"
+  },
+  "homepage": "https://917dhj.github.io/DeepPaperNote/",
+  "repository": "https://github.com/917Dhj/DeepPaperNote",
+  "license": "MIT",
+  "keywords": [
+    "academic-research",
+    "obsidian",
+    "paper-reading",
+    "research-paper",
+    "deep-reading"
+  ]
+}

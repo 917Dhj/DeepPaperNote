@@ -89,6 +89,58 @@ def test_codex_adapter_stays_thin() -> None:
     assert "$deeppapernote" in prompt and len(prompt) < 160
 
 
+def test_antigravity_plugin_manifest_is_valid_and_synced() -> None:
+    allowed_keys = {
+        "$schema",
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "disabled",
+        "logo",
+        "suggestedPrompts",
+        "skills",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "extensions",
+    }
+    agy_manifest = json.loads(
+        (PROJECT_ROOT / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    claude_manifest = json.loads(
+        (PROJECT_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    codex_manifest = json.loads(
+        (PROJECT_ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+
+    assert set(agy_manifest).issubset(allowed_keys)
+    assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", agy_manifest["name"])
+    assert agy_manifest["name"] == claude_manifest["name"] == codex_manifest["name"]
+    assert agy_manifest["version"] == claude_manifest["version"] == codex_manifest["version"]
+
+    logo_rel = agy_manifest["logo"]
+    assert not logo_rel.startswith(("/", "http://", "https://"))
+    logo_path = PROJECT_ROOT / logo_rel
+    assert logo_path.is_file()
+    assert logo_path.suffix.lower() in {".svg", ".png", ".jpg", ".jpeg", ".webp"}
+
+    prompts = agy_manifest["suggestedPrompts"]
+    assert isinstance(prompts, list) and 1 <= len(prompts) <= 3
+    assert all(isinstance(item, str) and item.strip() for item in prompts)
+
+    for skill_dir in sorted((PROJECT_ROOT / "skills").iterdir()):
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        frontmatter = skill_md.read_text(encoding="utf-8").split("---", 2)[1]
+        match = re.search(r"^name:\s*(\S+)\s*$", frontmatter, re.MULTILINE)
+        assert match and match.group(1) == skill_dir.name
+
+
 def note_quality_structural_sections() -> tuple[str, ...]:
     text = (SKILL_ROOT / "references" / "note-quality.md").read_text(encoding="utf-8")
     start = text.index("The note should usually include:")

@@ -9,7 +9,9 @@
 [![Homepage](https://img.shields.io/badge/homepage-online-2563eb)](https://917dhj.github.io/DeepPaperNote/)
 [![Release](https://img.shields.io/github/v/release/917Dhj/DeepPaperNote?display_name=tag&color=0f766e)](https://github.com/917Dhj/DeepPaperNote/releases)
 [![License](https://img.shields.io/badge/license-MIT-c9a227)](./LICENSE)
-[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%2B%20Codex-7c3aed)](./skills/deeppapernote/SKILL.md)
+[![Claude][badge-claude]](./.claude-plugin/plugin.json)
+[![Codex][badge-codex]](./.codex-plugin/plugin.json)
+[![Agy][badge-antigravity]](./.antigravity-plugin/plugin.json)
 [![Output](https://img.shields.io/badge/output-Obsidian-16a34a)](./skills/deeppapernote/references/obsidian-format.md)
 
 </div>
@@ -22,7 +24,7 @@
 
 **When you study an important paper, the hard part is rarely the reading. It is turning what you understood into a note you can still use later.** Finding the source, matching figures to the text, copying numbers over, and tracing the method often take the better part of a day. And the papers you have read end up scattered, with nothing connecting one to another.
 
-**DeepPaperNote is an agent skill that runs in Claude Code, Codex, and any other agent that supports skills.** Hand it a paper, and it reads the full text, writes an illustrated deep-reading note, saves it into your Obsidian vault, and links it to the other papers you have read. **Every paper you read grows your academic wiki a little.**
+**DeepPaperNote is an agent skill that runs in Claude Code, Codex, Antigravity, and any other agent that supports skills.** Hand it a paper, and it reads the full text, writes an illustrated deep-reading note, saves it into your Obsidian vault, and links it to the other papers you have read. **Every paper you read grows your academic wiki a little.**
 
 - 🚀 **One sentence, one note.** No prompts to learn, no templates to set up. Say "Generate a deep-reading note for this paper" with a title, DOI, arXiv ID, or PDF, and it finds the paper, reads it in full, extracts the figures, and saves the note into your vault.
 - 🎓 **Reads like a domain expert.** From CS and AI to medicine, psychology, and the humanities, from new methods and benchmarks to surveys and clinical trials, your papers can all go to DeepPaperNote. Each of 10 paper types gets its own way of reading, drawn from more than 50 reviewer guidelines and reporting standards such as the NeurIPS review criteria and CONSORT, and tested on 34 real papers.
@@ -49,13 +51,19 @@ claude plugin marketplace add 917Dhj/DeepPaperNote
 claude plugin install deeppapernote@deeppapernote
 ```
 
+**Antigravity**: install the plugin from GitHub
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
+
 **Codex and other agents that support skills**: install with the skills CLI
 
 ```bash
 npx skills add 917Dhj/DeepPaperNote
 ```
 
-The plugin installs all four skills at once. The skills CLI lets you choose which skills to install and which agents receive them. To try it out, `deeppapernote` alone is enough; see [below](#-from-paper-to-wiki) for what the other three do.
+Both plugin installs add all four skills at once. The skills CLI lets you choose which skills to install and which agents receive them. To try it out, `deeppapernote` alone is enough; see [below](#-from-paper-to-wiki) for what the other three do.
 
 ### 2. Install the PDF dependency
 
@@ -88,6 +96,12 @@ claude plugin update deeppapernote@deeppapernote
 ```
 
 Restart Claude Code to apply the update.
+
+**Antigravity**:
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
 
 **skills CLI**:
 
@@ -219,3 +233,7 @@ The workflow is defined in [`skills/deeppapernote/SKILL.md`](./skills/deeppapern
 <p align="center">
   <a href="./LICENSE">MIT License</a> &copy; <a href="https://github.com/917Dhj">917Dhj</a>
 </p>
+
+[badge-claude]: https://img.shields.io/badge/Claude-D97757?logo=claude&logoColor=white
+[badge-codex]: https://img.shields.io/badge/Codex-262626?logo=data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTAwIDEwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNODQgNDNDODUgNDAgODUgMzcgODUgMzRDODQgMzIgODMgMjkgODIgMjZDNzggMTkgNjkgMTUgNjAgMTdDNTggMTQgNTUgMTIgNTIgMTFDNDggMTAgNDUgMTAgNDEgMTFDMzggMTEgMzQgMTMgMzIgMTVDMjkgMTggMjcgMjEgMjYgMjRDMjMgMjUgMjEgMjYgMTggMjdDMTYgMjkgMTQgMzEgMTMgMzRDOCA0MSA5IDUxIDE1IDU3QzE0IDYwIDE0IDYzIDE0IDY2QzE1IDY5IDE2IDcxIDE3IDc0QzIxIDgxIDMwIDg1IDM5IDgzQzQxIDg1IDQzIDg3IDQ1IDg4QzQ4IDg5IDUxIDkwIDU0IDkwQzYyIDkwIDcwIDg0IDczIDc2Qzc2IDc1IDc4IDc0IDgxIDczQzgzIDcxIDg1IDY5IDg2IDY2QzkxIDU5IDkwIDQ5IDg0IDQzWk01NCA4NUM1MCA4NSA0NyA4NCA0NCA4MUw0NSA4MUw2MSA3MkM2MSA3MiA2MSA3MSA2MSA3MUM2MiA3MSA2MiA3MCA2MiA3MFY0N0w2OSA1MUM2OSA1MSA2OSA1MSA2OSA1MVY3MEM2OSA3OCA2MiA4NSA1NCA4NVpNMjEgNzFDMjAgNjggMTkgNjQgMjAgNjFMMjAgNjFMMzYgNzFDMzcgNzEgMzcgNzEgMzcgNzFDMzggNzEgMzggNzEgMzkgNzFMNTggNTlWNjdDNTggNjcgNTggNjcgNTggNjdDNTggNjcgNTggNjcgNTggNjdMNDIgNzdDMzUgODEgMjYgNzggMjEgNzFaTTE3IDM2QzE5IDMzIDIyIDMxIDI1IDMwVjQ5QzI1IDQ5IDI1IDUwIDI2IDUwQzI2IDUwIDI2IDUxIDI2IDUxTDQ2IDYyTDM5IDY2QzM5IDY2IDM5IDY2IDM5IDY2QzM5IDY2IDM5IDY2IDM5IDY2TDIzIDU3QzE2IDUzIDEzIDQzIDE3IDM2VjM2Wk03MyA0OUw1MyAzOEw2MCAzNEM2MCAzNCA2MCAzNCA2MCAzNEM2MCAzNCA2MCAzNCA2MCAzNEw3NiA0M0M3OSA0NSA4MSA0NyA4MiA0OUM4MyA1MiA4NCA1NSA4NCA1OEM4MyA2MCA4MiA2MyA4MSA2NUM3OSA2OCA3NyA2OSA3NCA3MFY1MUM3NCA1MSA3NCA1MSA3NCA1MEM3MyA1MCA3MyA0OSA3MyA0OVpNNzkgMzlMNzkgMzlMNjMgMzBDNjMgMjkgNjIgMjkgNjIgMjlDNjEgMjkgNjEgMjkgNjAgMzBMNDEgNDFWMzNDNDEgMzMgNDEgMzMgNDEgMzNDNDEgMzMgNDEgMzMgNDEgMzNMNTcgMjRDNjAgMjIgNjIgMjEgNjUgMjJDNjggMjIgNzEgMjMgNzMgMjRDNzUgMjYgNzcgMjggNzggMzFDNzkgMzMgODAgMzYgNzkgMzlWMzlINzlaTTM3IDUzTDMwIDQ5QzMwIDQ5IDMwIDQ5IDMwIDQ5QzMwIDQ5IDMwIDQ5IDMwIDQ5VjMwQzMwIDI3IDMxIDI1IDMzIDIyQzM0IDIwIDM2IDE4IDM5IDE3QzQyIDE2IDQ0IDE1IDQ3IDE1QzUwIDE2IDUzIDE3IDU1IDE5TDU0IDE5TDM5IDI4QzM4IDI5IDM4IDI5IDM4IDI5QzM3IDMwIDM3IDMwIDM3IDMxTDM3IDUzVjUzWk00MSA0NUw1MCA0MEw1OCA0NVY1NUw1MCA2MEw0MSA1NUw0MSA0NVoiIGZpbGw9IndoaXRlIi8%2BPC9zdmc%2B
+[badge-antigravity]: https://img.shields.io/badge/Agy-4285F4?logo=data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTAwIDEwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNODUgODhDOTAgOTIgOTcgODkgOTEgODNDNzEgNjMgNzUgMTAgNTAgMTBDMjUgMTAgMzAgNjMgMTAgODNDMiA5MCAxMCA5MiAxNSA4OEMzNCA3NSAzMyA1MyA1MCA1M0M2OCA1MyA2NiA3NSA4NSA4OFoiIGZpbGw9IndoaXRlIi8%2BPC9zdmc%2B

@@ -9,7 +9,9 @@
 [![主页](https://img.shields.io/badge/homepage-online-2563eb)](https://917dhj.github.io/DeepPaperNote/)
 [![版本](https://img.shields.io/github/v/release/917Dhj/DeepPaperNote?display_name=tag&color=0f766e)](https://github.com/917Dhj/DeepPaperNote/releases)
 [![许可证](https://img.shields.io/badge/license-MIT-c9a227)](./LICENSE)
-[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%2B%20Codex-7c3aed)](./skills/deeppapernote/SKILL.md)
+[![Claude][badge-claude]](./.claude-plugin/plugin.json)
+[![Codex][badge-codex]](./.codex-plugin/plugin.json)
+[![Agy][badge-antigravity]](./.antigravity-plugin/plugin.json)
 [![输出](https://img.shields.io/badge/output-Obsidian-16a34a)](./skills/deeppapernote/references/obsidian-format.md)
 
 </div>
@@ -22,7 +24,7 @@
 
 **精读一篇重要论文，最累的往往不是“看”，而是把读懂的东西整理成以后还用得上的笔记。** 找原文、对照图表、搬运数据、理清方法主线，一篇笔记常常要花掉大半天。而读过的论文散落各处，彼此之间没有任何联系。
 
-**DeepPaperNote 是一个 Agent Skill，可以运行在 Claude Code、Codex 等任何支持 skill 的 Agent 里**。把一篇论文交给它，它会读完全文，写成一篇图文并茂的精读笔记，存进你的 Obsidian 知识库，并连到你读过的其他论文上。**每读一篇，你的学术 Wiki 就长大一点。**
+**DeepPaperNote 是一个 Agent Skill，可以运行在 Claude Code、Codex、Antigravity 等任何支持 skill 的 Agent 里**。把一篇论文交给它，它会读完全文，写成一篇图文并茂的精读笔记，存进你的 Obsidian 知识库，并连到你读过的其他论文上。**每读一篇，你的学术 Wiki 就长大一点。**
 
 - 🚀 **一句话，一篇笔记**：不用学提示词，也不用配模板。说一句“给这篇论文生成深度笔记”，附上标题、DOI、arXiv ID 或 PDF，它会自己找原文、读全文、提取图表，把笔记存进知识库。
 - 🎓 **像领域专家一样读**：从 CS/AI 到医学、心理乃至人文，从新方法、Benchmark 到综述和临床试验，你的论文都可以交给它。10 种论文类型各有一套专门的读法，参考了 NeurIPS 审稿标准、CONSORT 等 50 多份审稿指南和报告规范，并在 34 篇真实论文上反复检验。
@@ -49,13 +51,19 @@ claude plugin marketplace add 917Dhj/DeepPaperNote
 claude plugin install deeppapernote@deeppapernote
 ```
 
+**Antigravity**：直接从 GitHub 安装插件
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
+
 **Codex 及其他支持 skill 的 Agent**：用 skills CLI 安装
 
 ```bash
 npx skills add 917Dhj/DeepPaperNote
 ```
 
-插件方式会一次装上全部四个 skill。skills CLI 会让你选择装哪些 skill、装到哪些 Agent。只想先试试的话，装 `deeppapernote` 一个就够了，另外三个的用途见[下文](#-从论文到知识库)。
+插件方式都会一次装上全部四个 skill。skills CLI 会让你选择装哪些 skill、装到哪些 Agent。只想先试试的话，装 `deeppapernote` 一个就够了，另外三个的用途见[下文](#-从论文到知识库)。
 
 ### 2. 安装 PDF 依赖
 
@@ -88,6 +96,12 @@ claude plugin update deeppapernote@deeppapernote
 ```
 
 更新后重启 Claude Code 生效。
+
+**Antigravity**：
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
 
 **skills CLI**：
 
@@ -219,3 +233,7 @@ python3 -m ruff check skills tests
 <p align="center">
   <a href="./LICENSE">MIT License</a> &copy; <a href="https://github.com/917Dhj">917Dhj</a>
 </p>
+
+[badge-claude]: https://img.shields.io/badge/Claude-D97757?logo=claude&logoColor=white
+[badge-codex]: https://img.shields.io/badge/Codex-262626?logo=data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTAwIDEwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNODQgNDNDODUgNDAgODUgMzcgODUgMzRDODQgMzIgODMgMjkgODIgMjZDNzggMTkgNjkgMTUgNjAgMTdDNTggMTQgNTUgMTIgNTIgMTFDNDggMTAgNDUgMTAgNDEgMTFDMzggMTEgMzQgMTMgMzIgMTVDMjkgMTggMjcgMjEgMjYgMjRDMjMgMjUgMjEgMjYgMTggMjdDMTYgMjkgMTQgMzEgMTMgMzRDOCA0MSA5IDUxIDE1IDU3QzE0IDYwIDE0IDYzIDE0IDY2QzE1IDY5IDE2IDcxIDE3IDc0QzIxIDgxIDMwIDg1IDM5IDgzQzQxIDg1IDQzIDg3IDQ1IDg4QzQ4IDg5IDUxIDkwIDU0IDkwQzYyIDkwIDcwIDg0IDczIDc2Qzc2IDc1IDc4IDc0IDgxIDczQzgzIDcxIDg1IDY5IDg2IDY2QzkxIDU5IDkwIDQ5IDg0IDQzWk01NCA4NUM1MCA4NSA0NyA4NCA0NCA4MUw0NSA4MUw2MSA3MkM2MSA3MiA2MSA3MSA2MSA3MUM2MiA3MSA2MiA3MCA2MiA3MFY0N0w2OSA1MUM2OSA1MSA2OSA1MSA2OSA1MVY3MEM2OSA3OCA2MiA4NSA1NCA4NVpNMjEgNzFDMjAgNjggMTkgNjQgMjAgNjFMMjAgNjFMMzYgNzFDMzcgNzEgMzcgNzEgMzcgNzFDMzggNzEgMzggNzEgMzkgNzFMNTggNTlWNjdDNTggNjcgNTggNjcgNTggNjdDNTggNjcgNTggNjcgNTggNjdMNDIgNzdDMzUgODEgMjYgNzggMjEgNzFaTTE3IDM2QzE5IDMzIDIyIDMxIDI1IDMwVjQ5QzI1IDQ5IDI1IDUwIDI2IDUwQzI2IDUwIDI2IDUxIDI2IDUxTDQ2IDYyTDM5IDY2QzM5IDY2IDM5IDY2IDM5IDY2QzM5IDY2IDM5IDY2IDM5IDY2TDIzIDU3QzE2IDUzIDEzIDQzIDE3IDM2VjM2Wk03MyA0OUw1MyAzOEw2MCAzNEM2MCAzNCA2MCAzNCA2MCAzNEM2MCAzNCA2MCAzNCA2MCAzNEw3NiA0M0M3OSA0NSA4MSA0NyA4MiA0OUM4MyA1MiA4NCA1NSA4NCA1OEM4MyA2MCA4MiA2MyA4MSA2NUM3OSA2OCA3NyA2OSA3NCA3MFY1MUM3NCA1MSA3NCA1MSA3NCA1MEM3MyA1MCA3MyA0OSA3MyA0OVpNNzkgMzlMNzkgMzlMNjMgMzBDNjMgMjkgNjIgMjkgNjIgMjlDNjEgMjkgNjEgMjkgNjAgMzBMNDEgNDFWMzNDNDEgMzMgNDEgMzMgNDEgMzNDNDEgMzMgNDEgMzMgNDEgMzNMNTcgMjRDNjAgMjIgNjIgMjEgNjUgMjJDNjggMjIgNzEgMjMgNzMgMjRDNzUgMjYgNzcgMjggNzggMzFDNzkgMzMgODAgMzYgNzkgMzlWMzlINzlaTTM3IDUzTDMwIDQ5QzMwIDQ5IDMwIDQ5IDMwIDQ5QzMwIDQ5IDMwIDQ5IDMwIDQ5VjMwQzMwIDI3IDMxIDI1IDMzIDIyQzM0IDIwIDM2IDE4IDM5IDE3QzQyIDE2IDQ0IDE1IDQ3IDE1QzUwIDE2IDUzIDE3IDU1IDE5TDU0IDE5TDM5IDI4QzM4IDI5IDM4IDI5IDM4IDI5QzM3IDMwIDM3IDMwIDM3IDMxTDM3IDUzVjUzWk00MSA0NUw1MCA0MEw1OCA0NVY1NUw1MCA2MEw0MSA1NUw0MSA0NVoiIGZpbGw9IndoaXRlIi8%2BPC9zdmc%2B
+[badge-antigravity]: https://img.shields.io/badge/Agy-4285F4?logo=data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTAwIDEwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNODUgODhDOTAgOTIgOTcgODkgOTEgODNDNzEgNjMgNzUgMTAgNTAgMTBDMjUgMTAgMzAgNjMgMTAgODNDMiA5MCAxMCA5MiAxNSA4OEMzNCA3NSAzMyA1MyA1MCA1M0M2OCA1MyA2NiA3NSA4NSA4OFoiIGZpbGw9IndoaXRlIi8%2BPC9zdmc%2B

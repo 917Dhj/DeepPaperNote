@@ -4,9 +4,9 @@
 
 DeepPaperNote is:
 
-- a dual-stack Claude Code and Codex plugin repository
+- a multi-agent plugin repository for Claude Code, Codex, and Antigravity
 - designed for deep reading of one paper at a time
-- intended to support both Claude Code and Codex
+- intended to support Claude Code, Codex, and Antigravity
 - focused on producing a high-quality Obsidian-oriented paper note
 
 DeepPaperNote is not:
@@ -22,7 +22,7 @@ Use the following source-of-truth hierarchy when working in this repository:
 - `skills/deeppapernote/scripts/` and `skills/deeppapernote/references/` are part of the reusable core
 - `README.md` and `README.zh-CN.md` are user-facing documentation, not the canonical workflow
 - `skills/deeppapernote/agents/openai.yaml` is the Codex adapter layer
-- `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json` are host manifests and should stay thin
+- `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and `.antigravity-plugin/plugin.json` are host manifests and should stay thin
 
 Adapter layers should stay thin and should not redefine the workflow independently.
 
@@ -48,6 +48,7 @@ The repository is layered as follows:
 - `CLAUDE.md` provides Claude Code project-level guidance and includes `AGENTS.md` via `@AGENTS.md`
 - `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` identify the Claude Code plugin and its marketplace entry
 - `.codex-plugin/plugin.json` identifies the Codex plugin
+- `.antigravity-plugin/plugin.json` identifies the Antigravity plugin (with `assets/logo.svg`)
 - `skills/deeppapernote/references/` stores durable workflow and writing guidance
 - `skills/deeppapernote/scripts/` implements the deterministic pipeline and support utilities
 - `skills/deeppapernote/agents/openai.yaml` is the Codex adapter
