@@ -9,7 +9,7 @@
 [![主页](https://img.shields.io/badge/homepage-online-2563eb)](https://917dhj.github.io/DeepPaperNote/)
 [![版本](https://img.shields.io/github/v/release/917Dhj/DeepPaperNote?display_name=tag&color=0f766e)](https://github.com/917Dhj/DeepPaperNote/releases)
 [![许可证](https://img.shields.io/badge/license-MIT-c9a227)](./LICENSE)
-[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%2B%20Codex-7c3aed)](./skills/deeppapernote/SKILL.md)
+[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%2B%20Codex%20%2B%20Antigravity-7c3aed)](./skills/deeppapernote/SKILL.md)
 [![输出](https://img.shields.io/badge/output-Obsidian-16a34a)](./skills/deeppapernote/references/obsidian-format.md)
 
 </div>
@@ -22,7 +22,7 @@
 
 **精读一篇重要论文，最累的往往不是“看”，而是把读懂的东西整理成以后还用得上的笔记。** 找原文、对照图表、搬运数据、理清方法主线，一篇笔记常常要花掉大半天。而读过的论文散落各处，彼此之间没有任何联系。
 
-**DeepPaperNote 是一个 Agent Skill，可以运行在 Claude Code、Codex 等任何支持 skill 的 Agent 里**。把一篇论文交给它，它会读完全文，写成一篇图文并茂的精读笔记，存进你的 Obsidian 知识库，并连到你读过的其他论文上。**每读一篇，你的学术 Wiki 就长大一点。**
+**DeepPaperNote 是一个 Agent Skill，可以运行在 Claude Code、Codex、Antigravity 等任何支持 skill 的 Agent 里**。把一篇论文交给它，它会读完全文，写成一篇图文并茂的精读笔记，存进你的 Obsidian 知识库，并连到你读过的其他论文上。**每读一篇，你的学术 Wiki 就长大一点。**
 
 - 🚀 **一句话，一篇笔记**：不用学提示词，也不用配模板。说一句“给这篇论文生成深度笔记”，附上标题、DOI、arXiv ID 或 PDF，它会自己找原文、读全文、提取图表，把笔记存进知识库。
 - 🎓 **像领域专家一样读**：从 CS/AI 到医学、心理乃至人文，从新方法、Benchmark 到综述和临床试验，你的论文都可以交给它。10 种论文类型各有一套专门的读法，参考了 NeurIPS 审稿标准、CONSORT 等 50 多份审稿指南和报告规范，并在 34 篇真实论文上反复检验。
@@ -49,13 +49,19 @@ claude plugin marketplace add 917Dhj/DeepPaperNote
 claude plugin install deeppapernote@deeppapernote
 ```
 
+**Antigravity**：直接从 GitHub 安装插件
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
+
 **Codex 及其他支持 skill 的 Agent**：用 skills CLI 安装
 
 ```bash
 npx skills add 917Dhj/DeepPaperNote
 ```
 
-插件方式会一次装上全部四个 skill。skills CLI 会让你选择装哪些 skill、装到哪些 Agent。只想先试试的话，装 `deeppapernote` 一个就够了，另外三个的用途见[下文](#-从论文到知识库)。
+插件方式都会一次装上全部四个 skill。skills CLI 会让你选择装哪些 skill、装到哪些 Agent。只想先试试的话，装 `deeppapernote` 一个就够了，另外三个的用途见[下文](#-从论文到知识库)。
 
 ### 2. 安装 PDF 依赖
 
@@ -88,6 +94,12 @@ claude plugin update deeppapernote@deeppapernote
 ```
 
 更新后重启 Claude Code 生效。
+
+**Antigravity**：
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
 
 **skills CLI**：
 

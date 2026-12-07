@@ -9,7 +9,7 @@
 [![Homepage](https://img.shields.io/badge/homepage-online-2563eb)](https://917dhj.github.io/DeepPaperNote/)
 [![Release](https://img.shields.io/github/v/release/917Dhj/DeepPaperNote?display_name=tag&color=0f766e)](https://github.com/917Dhj/DeepPaperNote/releases)
 [![License](https://img.shields.io/badge/license-MIT-c9a227)](./LICENSE)
-[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%2B%20Codex-7c3aed)](./skills/deeppapernote/SKILL.md)
+[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%2B%20Codex%20%2B%20Antigravity-7c3aed)](./skills/deeppapernote/SKILL.md)
 [![Output](https://img.shields.io/badge/output-Obsidian-16a34a)](./skills/deeppapernote/references/obsidian-format.md)
 
 </div>
@@ -22,7 +22,7 @@
 
 **When you study an important paper, the hard part is rarely the reading. It is turning what you understood into a note you can still use later.** Finding the source, matching figures to the text, copying numbers over, and tracing the method often take the better part of a day. And the papers you have read end up scattered, with nothing connecting one to another.
 
-**DeepPaperNote is an agent skill that runs in Claude Code, Codex, and any other agent that supports skills.** Hand it a paper, and it reads the full text, writes an illustrated deep-reading note, saves it into your Obsidian vault, and links it to the other papers you have read. **Every paper you read grows your academic wiki a little.**
+**DeepPaperNote is an agent skill that runs in Claude Code, Codex, Antigravity, and any other agent that supports skills.** Hand it a paper, and it reads the full text, writes an illustrated deep-reading note, saves it into your Obsidian vault, and links it to the other papers you have read. **Every paper you read grows your academic wiki a little.**
 
 - 🚀 **One sentence, one note.** No prompts to learn, no templates to set up. Say "Generate a deep-reading note for this paper" with a title, DOI, arXiv ID, or PDF, and it finds the paper, reads it in full, extracts the figures, and saves the note into your vault.
 - 🎓 **Reads like a domain expert.** From CS and AI to medicine, psychology, and the humanities, from new methods and benchmarks to surveys and clinical trials, your papers can all go to DeepPaperNote. Each of 10 paper types gets its own way of reading, drawn from more than 50 reviewer guidelines and reporting standards such as the NeurIPS review criteria and CONSORT, and tested on 34 real papers.
@@ -49,13 +49,19 @@ claude plugin marketplace add 917Dhj/DeepPaperNote
 claude plugin install deeppapernote@deeppapernote
 ```
 
+**Antigravity**: install the plugin from GitHub
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
+
 **Codex and other agents that support skills**: install with the skills CLI
 
 ```bash
 npx skills add 917Dhj/DeepPaperNote
 ```
 
-The plugin installs all four skills at once. The skills CLI lets you choose which skills to install and which agents receive them. To try it out, `deeppapernote` alone is enough; see [below](#-from-paper-to-wiki) for what the other three do.
+Both plugin installs add all four skills at once. The skills CLI lets you choose which skills to install and which agents receive them. To try it out, `deeppapernote` alone is enough; see [below](#-from-paper-to-wiki) for what the other three do.
 
 ### 2. Install the PDF dependency
 
@@ -88,6 +94,12 @@ claude plugin update deeppapernote@deeppapernote
 ```
 
 Restart Claude Code to apply the update.
+
+**Antigravity**:
+
+```bash
+agy plugin install https://github.com/917Dhj/DeepPaperNote
+```
 
 **skills CLI**:
 

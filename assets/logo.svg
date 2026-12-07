@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="DeepPaperNote">
+  <defs>
+    <linearGradient id="dpn-ivory" x1="20" y1="20" x2="60" y2="90" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF9"/>
+      <stop offset="100%" stop-color="#EFE8DC"/>
+    </linearGradient>
+    <linearGradient id="dpn-amber" x1="64" y1="12" x2="88" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F1B66B"/>
+      <stop offset="100%" stop-color="#DF954B"/>
+    </linearGradient>
+    <linearGradient id="dpn-terra" x1="54" y1="56" x2="88" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D48063"/>
+      <stop offset="100%" stop-color="#B86246"/>
+    </linearGradient>
+    <linearGradient id="dpn-obsidian" x1="108" y1="38" x2="64" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272421"/>
+      <stop offset="100%" stop-color="#141311"/>
+    </linearGradient>
+    <clipPath id="dpn-wiki-facet">
+      <polygon points="64,12 108,38 108,90 64,116 86,54"/>
+    </clipPath>
+  </defs>
+
+  <polygon points="64,12 108,38 86,54" fill="#2D2A26"/>
+  <polygon points="108,38 108,90 64,116 86,54" fill="url(#dpn-obsidian)"/>
+
+  <polygon points="64,12 20,38 20,90 50,63" fill="url(#dpn-ivory)"/>
+  <polygon points="20,90 64,116 50,63" fill="#DDD4C5"/>
+
+  <polygon points="64,12 86,54 50,63" fill="url(#dpn-amber)"/>
+  <polygon points="86,54 64,116 50,63" fill="url(#dpn-terra)"/>
+
+  <g clip-path="url(#dpn-wiki-facet)">
+    <line x1="86" y1="54" x2="98" y2="54" stroke="#E8A55A" stroke-opacity="0.85" stroke-width="2" stroke-linecap="round"/>
+    <line x1="98" y1="54" x2="94" y2="75" stroke="#E8A55A" stroke-opacity="0.8" stroke-width="2" stroke-linecap="round"/>
+    <line x1="86" y1="54" x2="94" y2="75" stroke="#FAF9F5" stroke-opacity="0.32" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="94" y1="75" x2="80" y2="91" stroke="#5DB8A6" stroke-opacity="0.85" stroke-width="2" stroke-linecap="round"/>
+    <line x1="98" y1="54" x2="91" y2="34" stroke="#FAF9F5" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round"/>
+
+    <circle cx="91" cy="34" r="3" fill="#FAF9F5"/>
+    <circle cx="98" cy="54" r="3.8" fill="#E8A55A"/>
+    <circle cx="94" cy="75" r="3.6" fill="#CC785C" stroke="#FAF9F5" stroke-width="1.2"/>
+    <circle cx="80" cy="91" r="3.2" fill="#5DB8A6"/>
+  </g>
+
+  <polyline points="64,13.5 50,63 64,114.5" fill="none" stroke="#FFFDF9" stroke-opacity="0.48" stroke-width="1.2" stroke-linejoin="round"/>
+  <line x1="50" y1="63" x2="86" y2="54" stroke="#FFFDF9" stroke-opacity="0.4" stroke-width="1.2"/>
+  <circle cx="86" cy="54" r="3.5" fill="#FAF9F5" stroke="#181715" stroke-width="1.5"/>
+
+  <polygon points="64,12 108,38 108,90 64,116 20,90 20,38" fill="none" stroke="#575149" stroke-opacity="0.72" stroke-width="2" stroke-linejoin="round"/>
+</svg>

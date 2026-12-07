@@ -30,7 +30,7 @@ The core should be agent-agnostic wherever possible.
 A platform adapter can include:
 - `SKILL.md`
 - `agents/openai.yaml`
-- repository-level plugin manifests such as `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`
+- repository-level plugin manifests such as `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, and `.antigravity-plugin/plugin.json`
 - trigger phrasing
 - tool-selection instructions for the host environment
 - interaction-style notes
