@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import re
 import sys
@@ -22,11 +24,15 @@ from common import (
     runtime_config,
 )
 from contracts import WRITING_CONTRACT_RULES
-from extract_pdf_assets import _render_crop, _unique_figure_asset_filename, save_image_bytes
+from extract_pdf_assets import _unique_figure_asset_filename, save_image_bytes
 from lint_grounding import drop_reason_is_valid, visual_review_evidence_is_valid
 from localization import normalize_output_language, require_artifact_output_language
-from source_corpus import SourceCorpusLoadError, load_source_corpus
 from write_obsidian_note import atomic_write_note
+
+try:
+    from PIL import Image  # type: ignore
+except ImportError:  # pragma: no cover
+    Image = None
 
 DECISION_VALUES = set(WRITING_CONTRACT_RULES["figure_decision_values"])
 INSERTABLE_KINDS = set(WRITING_CONTRACT_RULES["usable_insert_candidate"]["kinds"])
@@ -221,7 +227,10 @@ def caption_items(source_manifest: dict[str, Any]) -> list[dict[str, Any]]:
     )
     raw_items: list[dict[str, Any]] = []
     for kind, key in (("figure", "figures"), ("table", "tables")):
-        for item in captions.get(key, []) or []:
+        items = captions.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
             if isinstance(item, dict):
                 raw_items.append({**dict(item), "kind": kind})
     return normalized_caption_items(raw_items)
@@ -231,12 +240,8 @@ def source_caption_items(
     source_manifest: dict[str, Any],
     source_manifest_input: str = "",
 ) -> list[dict[str, Any]]:
-    if input_is_file(source_manifest_input):
-        try:
-            corpus = load_source_corpus(source_manifest_input)
-        except SourceCorpusLoadError as exc:
-            raise SystemExit(str(exc)) from exc
-        return normalized_caption_items(corpus.caption_items())
+    if not source_manifest and input_is_file(source_manifest_input):
+        source_manifest = load_record(source_manifest_input)
     return caption_items(source_manifest)
 
 
@@ -317,10 +322,91 @@ def normalized_bbox(page_rect, bbox: list[float]) -> list[float]:
     ]
 
 
+def _encode_pixmap_png(pix: Any) -> bytes:
+    """Encode a PyMuPDF pixmap as lossless PNG, preferring PIL at compress_level=3."""
+    if Image is not None:
+        mode = {
+            (1, False): "L",
+            (2, True): "LA",
+            (3, False): "RGB",
+            (4, True): "RGBA",
+        }.get((pix.n, bool(pix.alpha)))
+        if mode is not None and pix.stride == pix.width * pix.n:
+            image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG", compress_level=3)
+            return buffer.getvalue()
+    return pix.tobytes("png")
+
+
+class _PdfRenderSession:
+    """Reuse one open PyMuPDF document and per-page DisplayLists across crop renders."""
+
+    def __init__(self) -> None:
+        self._pdf_path: Path | None = None
+        self._doc: Any = None
+        self._pages: dict[int, Any] = {}
+        self._displaylists: dict[int, Any] = {}
+
+    def __enter__(self) -> _PdfRenderSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._displaylists.clear()
+        self._pages.clear()
+        if self._doc is not None:
+            self._doc.close()
+            self._doc = None
+        self._pdf_path = None
+
+    def _ensure_doc(self, pdf_path: Path) -> Any:
+        from common import fitz
+
+        if fitz is None or not pdf_path.is_file():
+            return None
+        resolved = pdf_path.resolve()
+        if self._doc is not None and self._pdf_path == resolved:
+            return self._doc
+        self.close()
+        self._pdf_path = resolved
+        self._doc = fitz.open(resolved)
+        return self._doc
+
+    def render_crop(
+        self,
+        pdf_path: Path,
+        page_number: int,
+        bbox: tuple[float, float, float, float],
+        dpi: int,
+    ) -> tuple[bytes, Any] | None:
+        from common import fitz
+
+        doc = self._ensure_doc(pdf_path)
+        if doc is None or fitz is None:
+            return None
+        page = self._pages.get(page_number)
+        if page is None:
+            page = doc[page_number - 1]
+            self._pages[page_number] = page
+        displaylist = self._displaylists.get(page_number)
+        if displaylist is None:
+            displaylist = page.get_displaylist()
+            self._displaylists[page_number] = displaylist
+        scale = dpi / 72.0
+        matrix = fitz.Matrix(scale, scale)
+        clip = fitz.Rect(*bbox)
+        pix = displaylist.get_pixmap(matrix=matrix, clip=clip, alpha=False)
+        return _encode_pixmap_png(pix), page.rect
+
+
 def prepare_review_candidate(
     caption: dict[str, Any],
     plan_item: dict[str, Any],
     assets_wrapper: dict[str, Any],
+    render_session: _PdfRenderSession | None = None,
 ) -> dict[str, Any]:
     image_path = source_image_path(plan_item)
     filename = source_image_filename(plan_item)
@@ -338,34 +424,37 @@ def prepare_review_candidate(
         "normalized_bbox": [],
         "render_dpi": 0,
     }
+    sha256_digest = ""
     if pdf_path.is_file() and page_number > 0 and len(bbox) == 4:
-        doc = None
+        own_session = render_session is None
+        session = _PdfRenderSession() if own_session else render_session
         try:
-            from common import fitz
-
-            if fitz is not None:
-                doc = fitz.open(pdf_path.resolve())
-                page = doc[page_number - 1]
+            rendered = session.render_crop(
+                pdf_path,
+                page_number,
+                tuple(float(value) for value in bbox),
+                REVIEW_RENDER_DPI,
+            )
+            if rendered is not None:
+                png_bytes, page_rect = rendered
                 source = Path(image_path).expanduser()
                 output_path = source.with_name(f"{source.stem}_review.png")
-                save_image_bytes(
-                    output_path,
-                    _render_crop(page, tuple(float(value) for value in bbox), REVIEW_RENDER_DPI),
-                )
+                save_image_bytes(output_path, png_bytes)
                 image_path = str(output_path)
                 filename = output_path.name
+                sha256_digest = hashlib.sha256(png_bytes).hexdigest()
                 evidence["candidate_path"] = image_path
-                evidence["normalized_bbox"] = normalized_bbox(page.rect, bbox)
+                evidence["normalized_bbox"] = normalized_bbox(page_rect, bbox)
                 evidence["render_dpi"] = REVIEW_RENDER_DPI
         except (OSError, RuntimeError, ValueError, IndexError):
             pass
         finally:
-            if doc is not None:
-                doc.close()
+            if own_session:
+                session.close()
     return {
         "path": image_path,
         "filename": filename,
-        "sha256": file_sha256(image_path),
+        "sha256": sha256_digest or file_sha256(image_path),
         "review_evidence": evidence,
     }
 
@@ -394,13 +483,13 @@ def parse_bbox(value: str) -> list[float]:
         raise SystemExit("--bbox must be four numbers: x0,y0,x1,y1.") from exc
 
 
-def render_page_region(
+def _render_page_region_with_hash(
     pdf_path: Path,
     page_number: int,
     normalized: list[float],
     output_path: Path,
-) -> list[float]:
-    """Render a page-normalized region from the PDF and return it in page points."""
+) -> tuple[list[float], str]:
+    """Render a page-normalized region from the PDF and return (bbox_pt, png_sha256)."""
     from common import fitz
 
     if fitz is None:
@@ -420,10 +509,27 @@ def render_page_region(
             page_rect.x0 + x1 * page_rect.width,
             page_rect.y0 + y1 * page_rect.height,
         ]
-        save_image_bytes(output_path, _render_crop(page, tuple(bbox_pt), REVIEW_RENDER_DPI))
+        scale = REVIEW_RENDER_DPI / 72.0
+        matrix = fitz.Matrix(scale, scale)
+        clip = fitz.Rect(*bbox_pt)
+        pix = page.get_pixmap(matrix=matrix, clip=clip, alpha=False)
+        png_bytes = _encode_pixmap_png(pix)
+        save_image_bytes(output_path, png_bytes)
+        digest = hashlib.sha256(png_bytes).hexdigest()
     finally:
         doc.close()
-    return [round(value, 6) for value in bbox_pt]
+    return [round(value, 6) for value in bbox_pt], digest
+
+
+def render_page_region(
+    pdf_path: Path,
+    page_number: int,
+    normalized: list[float],
+    output_path: Path,
+) -> list[float]:
+    """Render a page-normalized region from the PDF and return it in page points."""
+    bbox_pt, _ = _render_page_region_with_hash(pdf_path, page_number, normalized, output_path)
+    return bbox_pt
 
 
 def pending_visual_review(
@@ -459,7 +565,7 @@ def apply_repair(item: dict[str, Any]) -> None:
     revised_bbox = review["revised_bbox"]
     evidence = item["review_evidence"]
     repair_path = source_path.with_name(f"{source_path.stem}_repair{attempts + 1}.png")
-    bbox_pt = render_page_region(
+    bbox_pt, digest = _render_page_region_with_hash(
         Path(str(evidence.get("source_pdf_path", ""))).expanduser(),
         int(evidence.get("source_page", 0) or 0),
         revised_bbox,
@@ -468,7 +574,7 @@ def apply_repair(item: dict[str, Any]) -> None:
     item["decision"] = "review_pending"
     item["source_image_path"] = str(repair_path)
     item["source_image_filename"] = repair_path.name
-    item["source_image_sha256"] = file_sha256(str(repair_path))
+    item["source_image_sha256"] = digest
     evidence.update(
         {
             "candidate_path": str(repair_path),
@@ -486,6 +592,7 @@ def decide(
     assets_wrapper: dict[str, Any] | None = None,
     asset_subdir: str = "images",
     vault_filename: str = "",
+    render_session: _PdfRenderSession | None = None,
 ) -> dict[str, Any]:
     label = normalize_whitespace(str(caption.get("label", "")))
     fallback_caption = normalize_whitespace(str(caption.get("caption", "")))[:40]
@@ -517,7 +624,9 @@ def decide(
     base["reason"] = plan_item.get("reason", "") or "selected_by_figure_plan"
     assets_wrapper = assets_wrapper or {}
     prepared = (
-        prepare_review_candidate(caption, plan_item, assets_wrapper)
+        prepare_review_candidate(
+            caption, plan_item, assets_wrapper, render_session=render_session
+        )
         if status == "usable_candidate"
         else {}
     )
@@ -560,16 +669,19 @@ def build_decisions(
 ) -> list[dict[str, Any]]:
     planned = planned_items(figures_wrapper)
     captions = source_caption_items(source_manifest, source_manifest_input)
-    decisions = [
-        decide(
-            caption,
-            planned.get(normalize_label(str(caption.get("label", "")))),
-            assets_wrapper,
-            checked_asset_subdir(asset_subdir),
-            vault_filename,
-        )
-        for caption, vault_filename in zip(captions, vault_image_filenames(captions))
-    ]
+    validated_subdir = checked_asset_subdir(asset_subdir)
+    with _PdfRenderSession() as render_session:
+        decisions = [
+            decide(
+                caption,
+                planned.get(normalize_label(str(caption.get("label", "")))),
+                assets_wrapper,
+                validated_subdir,
+                vault_filename,
+                render_session=render_session,
+            )
+            for caption, vault_filename in zip(captions, vault_image_filenames(captions))
+        ]
     for decision in decisions:
         if decision["decision"] not in DECISION_VALUES:
             decision["decision"] = "skip"
@@ -740,11 +852,11 @@ def measured_candidate(
         ".png", "_review.png"
     )
     pdf_path = Path(str(assets.get("pdf_path", ""))).expanduser()
-    bbox_pt = render_page_region(pdf_path, page_number, bbox, output_path)
+    bbox_pt, digest = _render_page_region_with_hash(pdf_path, page_number, bbox, output_path)
     return {
         "path": str(output_path),
         "filename": output_path.name,
-        "sha256": file_sha256(str(output_path)),
+        "sha256": digest,
         "review_evidence": {
             "candidate_path": str(output_path),
             "page_preview_path": page_preview_path(assets, page_number),

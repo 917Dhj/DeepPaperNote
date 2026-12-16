@@ -919,3 +919,169 @@ def test_bundle_summarizes_figure_asset_quality_and_hard_gate_rules() -> None:
     assert figure_contract["visual_quality_gate"] == "fail_closed"
     assert figure_contract["decision_table_required"] is True
     assert "visual_defect" in figure_contract["decision_values"]
+
+
+def _reference_extract_equation_candidates(
+    *,
+    full_text: str,
+    method_text: str,
+    experiment_text: str,
+    conclusion_text: str,
+    limit: int = 8,
+) -> list[dict]:
+    import re
+
+    from _evidence_heuristics import pick_sentences_by_keywords
+    from common import normalize_whitespace
+
+    candidates: list[dict] = []
+    seen: set[str] = set()
+
+    def add_candidate(text: str, section: str, kind_hint: str) -> None:
+        cleaned = normalize_whitespace(text)
+        if not extract_evidence.looks_like_math_candidate(cleaned, kind_hint):
+            return
+        marker = cleaned.lower()
+        if marker in seen:
+            return
+        seen.add(marker)
+        candidates.append(
+            {
+                "equation": cleaned,
+                "source_section": section,
+                "kind_hint": kind_hint,
+            }
+        )
+
+    math_like_patterns = [
+        (r"O\([^)]*\)", "method", "complexity"),
+        (r"\bp\([^)]*\)\s*=\s*[^.]{1,120}", "method", "objective"),
+        (r"\b(?:L|Loss|Err|ELBO|FID|IS|NLL)[A-Za-z0-9_]*\s*=\s*[^.]{1,120}", "experiment", "metric_equation"),
+        (r"[A-Za-z][A-Za-z0-9_]*\s*=\s*\([^)]*\)\s*\^[^\s,.;]+", "experiment", "scaling_law"),
+        (
+            r"[A-Za-z][A-Za-z0-9_{}()\\^\s]{0,60}\s*(?:>=|<=|≤|≥|≈|≠)\s*[A-Za-z][A-Za-z0-9_{}()\\^\s]{0,60}",
+            "method",
+            "comparison_equation",
+        ),
+        (r"[A-Za-z][A-Za-z0-9_]*\s*=\s*[^.]{1,100}", "method", "equation"),
+    ]
+    for pattern, section, kind_hint in math_like_patterns:
+        for match in re.finditer(pattern, full_text or ""):
+            add_candidate(match.group(0), section, kind_hint)
+            if len(candidates) >= limit:
+                return candidates
+
+    equation_sentences = pick_sentences_by_keywords(
+        " ".join(part for part in [method_text, experiment_text, conclusion_text] if part),
+        [
+            "objective",
+            "loss",
+            "likelihood",
+            "probability",
+            "optimiz",
+            "maximize",
+            "minimize",
+            "complexity",
+            "scaling law",
+            "equation",
+        ],
+        limit=limit,
+    )
+    for sentence in equation_sentences:
+        section = "method"
+        lower = sentence.lower()
+        if "scaling" in lower or "loss" in lower or "err" in lower:
+            section = "experiment"
+        add_candidate(sentence, section, "formula_context")
+        if len(candidates) >= limit:
+            break
+    return candidates[:limit]
+
+
+@pytest.mark.parametrize(
+    "full_text",
+    [
+        # Pure prose with no math operators at all.
+        (
+            "We study multi-stage neural retrieval across diverse benchmarks and evaluate "
+            "accuracy, robustness, and latency under realistic production workloads. "
+            * 40
+        ),
+        # Prose containing '=' inside normal text and config assignments alongside real math.
+        (
+            "When batch_size = 32 and lr = 1e-4, we also observe p(y_i|x_i) = \\frac{1}{Z_i}. "
+            "The scaling law is L_n = (N/N_c)^-0.076, and in prose x_t = y_t + \\sum_k z_k. "
+            "Moreover alpha_t <= beta_t <= gamma_t and R_t^{(c)} >= R_t^{(w)} hold."
+        ),
+        # Unicode comparison operators, multiline formulas, and complexity notation.
+        (
+            "Time complexity is O(n log n) while memory stays O(d^2).\n\n"
+            "ELBO_t\n=\n\\sum_k q_k - \\log p_k.\n"
+            "Bound: u_k ≤ v_k, w_k ≥ z_k, a_i ≈ b_i, c_j ≠ d_j.\n"
+            "Non-word boundary prefix αLoss_1 = \\log x_1 should not match metric_equation."
+        ),
+        # Numeric-only comparisons and prose '=' without math signals.
+        (
+            "With p <= 0.05 and n >= 100, temperature = 0.7 and model = baseline. "
+            "We compare foo = bar and baz = qux with no subscripts or LaTeX."
+        ),
+    ],
+)
+def test_extract_equation_candidates_parity_with_and_without_operators(full_text: str) -> None:
+    expected = _reference_extract_equation_candidates(
+        full_text=full_text,
+        method_text=full_text,
+        experiment_text=full_text,
+        conclusion_text="",
+        limit=20,
+    )
+    actual = extract_equation_candidates(
+        full_text=full_text,
+        method_text=full_text,
+        experiment_text=full_text,
+        conclusion_text="",
+        limit=20,
+    )
+
+    assert actual == expected
+
+
+def test_extract_evidence_presplits_each_section_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _evidence_heuristics
+
+    manifest_path = write_source_corpus_for_evidence(tmp_path)
+    output_path = tmp_path / "evidence.json"
+    calls: list[str] = []
+    real_split = extract_evidence.split_sentences
+
+    def counted_split(text: str) -> list[str]:
+        calls.append(text)
+        return real_split(text)
+
+    monkeypatch.setattr(extract_evidence, "split_sentences", counted_split)
+    monkeypatch.setattr(_evidence_heuristics, "split_sentences", counted_split)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_evidence.py",
+            "--source-manifest",
+            str(manifest_path),
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    extract_evidence.main()
+
+    # Source corpus has 4 distinct sections (intro/abstract share text, method, experiment,
+    # appendix) plus 1 mechanism caption string -> at most 6 split_sentences calls total
+    # (down from ~18 when each heuristic re-split section strings).
+    assert len(calls) <= 6
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload["status"] == "ok"
+    assert payload["evidence_pack"]["method_evidence"]
+    assert payload["evidence_pack"]["results_evidence"]

@@ -555,3 +555,37 @@ def test_missing_quality_signals_need_visual_check_and_keep_placeholder_mode() -
     assert planned[0]["insert_mode"] == "placeholder"
     assert planned[0]["figure_asset_candidate"]["candidate_status"] == "needs_visual_quality_check"
     assert planned[0]["candidate_pages"][0]["figure_assets"][0]["candidate_status"] == "needs_visual_quality_check"
+
+
+def test_attach_candidate_images_normalizes_each_page_text_once(monkeypatch) -> None:
+    import plan_figures
+
+    items = [
+        {"id": f"Figure {idx}", "caption": f"Benchmark throughput curve {idx}.", "insert_mode": "placeholder"}
+        for idx in range(1, 6)
+    ]
+    page_assets = [
+        {
+            "page_number": page_num,
+            "image_count": 1,
+            "figure_count": 0,
+            "page_text": f"Page {page_num} shows   Figure {page_num}   with benchmark throughput curve.",
+        }
+        for page_num in range(1, 5)
+    ]
+    seen_page_texts: list[str] = []
+    real_normalize = plan_figures.normalize_whitespace
+
+    def counting_normalize(text: str) -> str:
+        if "shows   Figure" in text:
+            seen_page_texts.append(text)
+        return real_normalize(text)
+
+    monkeypatch.setattr(plan_figures, "normalize_whitespace", counting_normalize)
+
+    planned = attach_candidate_images(items, page_assets=page_assets, figure_assets=[])
+
+    # 4 pages normalized once each (instead of 5 items * 4 pages = 20 times).
+    assert len(seen_page_texts) == 4
+    assert planned[0]["candidate_pages"][0]["page_number"] == 1
+    assert planned[3]["candidate_pages"][0]["page_number"] == 4
