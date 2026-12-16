@@ -29,6 +29,14 @@ AUTHOR_START_RE = re.compile(
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}[a-z]?\b", flags=re.IGNORECASE)
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*", flags=re.DOTALL)
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$")
+_DOI_PREFIX_RE = re.compile(r"^https?://(?:dx\.)?doi\.org/", flags=re.IGNORECASE)
+_ARXIV_PREFIX_RE = re.compile(r"^arxiv:\s*", flags=re.IGNORECASE)
+_SHORT_ACRONYM_STRIP_RE = re.compile(r"[^A-Za-z0-9]")
+_MATCH_SEP_RE = re.compile(r"[_-]+")
+_MATCH_NONWORD_RE = re.compile(r"[^\w\s\u3400-\u9fff]", flags=re.UNICODE)
+_WORD_CHAR_RE = re.compile(r"[\w]")
+# The only codepoints in [\u3400-\u9fff] that are not \w (Yijing hexagrams).
+_NONWORD_NONSPACE_RE = re.compile(r"[\u4dc0-\u4dff]")
 
 
 def _empty_candidate(raw_text: str, page_hint: str = "") -> dict[str, Any]:
@@ -248,28 +256,31 @@ def _h1_title(text: str) -> str:
 
 def _normalize_doi(value: str) -> str:
     doi = extract_doi(value) or ""
-    doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", doi, flags=re.IGNORECASE)
+    doi = _DOI_PREFIX_RE.sub("", doi)
     return doi.strip().lower()
 
 
 def _normalize_arxiv_id(value: str) -> str:
     arxiv_id = extract_arxiv_id(value) or ""
-    return re.sub(r"^arxiv:\s*", "", arxiv_id, flags=re.IGNORECASE).strip().lower()
+    return _ARXIV_PREFIX_RE.sub("", arxiv_id).strip().lower()
 
 
-def _short_acronym_like(value: str) -> bool:
-    compact = re.sub(r"[^A-Za-z0-9]", "", value)
+def _short_acronym_like(value: str, *, key: str | None = None) -> bool:
+    compact = _SHORT_ACRONYM_STRIP_RE.sub("", value)
     if len(compact) > 6:
         return False
-    key = _match_key(value)
-    return bool(compact and " " not in key)
+    norm_key = _match_key(value) if key is None else key
+    return bool(compact and " " not in norm_key)
 
 
 def _safe_text_key(value: str) -> str:
     key = normalize_whitespace(value)
-    if not key or _short_acronym_like(key):
+    if not key:
         return ""
-    if len(re.sub(r"\s+", "", _match_key(key))) < 8:
+    norm_key = _match_key(key)
+    if _short_acronym_like(key, key=norm_key):
+        return ""
+    if len(norm_key.replace(" ", "")) < 8:
         return ""
     return key
 
@@ -284,21 +295,45 @@ def _candidate_arxiv_ids(candidate: dict[str, Any], candidate_text: str) -> set[
         str(candidate.get("doi", "")),
         candidate_text,
     ]
-    return {_normalize_arxiv_id(value) for value in values if _normalize_arxiv_id(value)}
+    return {aid for value in values if (aid := _normalize_arxiv_id(value))}
 
 
 def _match_key(value: str) -> str:
-    text = normalize_whitespace(value).casefold()
-    text = re.sub(r"[_-]+", " ", text)
-    text = re.sub(r"[^\w\s\u3400-\u9fff]", " ", text, flags=re.UNICODE)
+    text = (value or "").casefold()
+    text = _MATCH_SEP_RE.sub(" ", text)
+    text = _MATCH_NONWORD_RE.sub(" ", text)
     return normalize_whitespace(text)
 
 
-def _contains_key(raw_text: str, key: str) -> bool:
-    raw_key = _match_key(raw_text)
-    needle = _match_key(key)
+def _contains_normalized_key(
+    raw_key: str,
+    needle: str,
+    *,
+    raw_padded: str | None = None,
+    raw_tokens: set[str] | None = None,
+    raw_has_nonword: bool | None = None,
+    needle_tokens: tuple[str, ...] | None = None,
+) -> bool:
     if not raw_key or not needle:
         return False
-    if re.search(r"[\w]", needle):
+    if raw_has_nonword is None:
+        raw_has_nonword = bool(_NONWORD_NONSPACE_RE.search(raw_key))
+    if not raw_has_nonword:
+        if raw_tokens is not None:
+            tokens = needle_tokens if needle_tokens is not None else tuple(needle.split())
+            if len(tokens) == 1:
+                return tokens[0] in raw_tokens
+            for token in tokens:
+                if token not in raw_tokens:
+                    return False
+        padded = raw_padded if raw_padded is not None else f" {raw_key} "
+        return f" {needle} " in padded
+    if needle not in raw_key:
+        return False
+    if _WORD_CHAR_RE.search(needle):
         return bool(re.search(rf"(?<!\w){re.escape(needle)}(?!\w)", raw_key))
-    return needle in raw_key
+    return True
+
+
+def _contains_key(raw_text: str, key: str) -> bool:
+    return _contains_normalized_key(_match_key(raw_text), _match_key(key))
