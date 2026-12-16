@@ -187,6 +187,8 @@ def run_preparation(pdf_path: Path, workdir: Path, env: dict[str, str]) -> dict:
         env,
         "--input",
         fetch,
+        "--source-manifest",
+        manifest,
         "--assets-dir",
         workdir / "assets",
         "--output",
