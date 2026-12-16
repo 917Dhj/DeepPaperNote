@@ -19,6 +19,7 @@ LANGUAGE_ALIASES = {"zh": "zh-CN", "zh-cn": "zh-CN", "zh_cn": "zh-CN", "en": "en
 KEY_RE = re.compile(r"^([A-Za-z_][\w-]*)[ \t]*:(?:[ \t]+(.*?))?[ \t]*$")
 ITEM_RE = re.compile(r"^[ \t]+-[ \t]+(.*?)[ \t]*$")
 H1_RE = re.compile(r"(?m)^#[ \t]+(.+?)[ \t]*$")
+FM_END_RE = re.compile(r"^---[ \t]*$", re.MULTILINE)
 
 
 def default_config_path() -> Path:
@@ -88,13 +89,15 @@ def _flow_list(value: str) -> list[str]:
 
 def split_frontmatter(text: str) -> tuple[str | None, str]:
     """(frontmatter block or None, body)."""
-    text = text.removeprefix("﻿").replace("\r\n", "\n")
+    text = text.removeprefix("\ufeff")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n")
     if not text.startswith("---\n"):
         return None, text
-    end = re.search(r"^---[ \t]*$", text[4:], flags=re.MULTILINE)
+    end = FM_END_RE.search(text, 4)
     if end is None:
         return None, text
-    return text[4 : 4 + end.start()], text[4 + end.end() :]
+    return text[4 : end.start()], text[end.end() :]
 
 
 def parse_frontmatter(block: str) -> dict[str, str | list[str]]:
@@ -133,11 +136,13 @@ def as_list(value: object) -> list[str]:
 
 def link_text(value: str) -> str:
     """`[[target|label]]` -> label, `[[target]]` -> target, plain text unchanged."""
-    match = re.fullmatch(r"\[\[([^\[\]]+)\]\]", value.strip())
-    if match is None:
-        return " ".join(value.split())
-    target, _, label = match.group(1).partition("|")
-    return " ".join((label or target.split("#", 1)[0]).split())
+    stripped = value.strip()
+    if stripped.startswith("[[") and stripped.endswith("]]"):
+        inner = stripped[2:-2]
+        if inner and "[" not in inner and "]" not in inner:
+            target, _, label = inner.partition("|")
+            return " ".join((label or target.split("#", 1)[0]).split())
+    return " ".join(value.split())
 
 
 def h1_title(body: str) -> str:

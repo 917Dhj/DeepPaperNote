@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import date, timedelta
@@ -31,6 +32,8 @@ PROPERTY_FIELDS = ("methods", "datasets", "tasks")
 LANG_SUFFIX_RE = re.compile(r"\.(zh-CN|en)$")
 MY_NOTES_RE = re.compile(r"(?m)^##[ \t]+(?:我的笔记|My Notes)[ \t]*$")
 TAKEAWAYS_RE = re.compile(r"(?m)^##[ \t]+(?:阅读收获|Takeaways)[ \t]*$")
+NEXT_H2_RE = re.compile(r"(?m)^##[ \t]+")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 JUDGMENT_RE = re.compile(r"^\s*[-*+]\s+\**((?:判断：|Judgment:).*?)\**\s*$")
 GUIDANCE_LINES = {
     "> [!note] 这一节留给你自己：写下你的判断、它和你研究的联系、想验证的点。重新生成这篇笔记时，这一节会原样保留。",
@@ -54,7 +57,8 @@ def _judgments(body: str) -> list[str]:
     match = TAKEAWAYS_RE.search(body)
     if match is None:
         return []
-    section = re.split(r"(?m)^##[ \t]+", body[match.end() :], maxsplit=1)[0]
+    next_h2 = NEXT_H2_RE.search(body, match.end())
+    section = body[match.end() : next_h2.start()] if next_h2 else body[match.end() :]
     return [found.group(1).strip() for line in section.splitlines() if (found := JUDGMENT_RE.match(line))]
 
 
@@ -98,13 +102,20 @@ def _papers(vault: Path, papers_dir: str, language: str) -> list[dict]:
     if not base.is_dir():
         return []
     memory = memory_path(vault).resolve()
+    memory_dir, memory_name = str(memory.parent), memory.name
     groups: dict[tuple[Path, str], list[dict]] = {}
-    for path in sorted(base.rglob("*.md")):
-        if path.resolve() == memory or any(part.startswith(".") for part in path.relative_to(base).parts):
-            continue
-        note = _read_note(path)
-        if note is not None:
-            groups.setdefault((path.parent, LANG_SUFFIX_RE.sub("", path.stem)), []).append(note)
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith(".") and name != "images")
+        parent = Path(dirpath)
+        for filename in sorted(filenames):
+            if filename.startswith(".") or not filename.endswith(".md"):
+                continue
+            if dirpath == memory_dir and filename == memory_name:
+                continue
+            path = parent / filename
+            note = _read_note(path)
+            if note is not None:
+                groups.setdefault((parent, LANG_SUFFIX_RE.sub("", path.stem)), []).append(note)
 
     papers = []
     for notes in groups.values():
@@ -126,7 +137,7 @@ def _papers(vault: Path, papers_dir: str, language: str) -> list[dict]:
                     field: _merge([link_text(v) for note in notes for v in as_list(note["fields"].get(field))])
                     for field in PROPERTY_FIELDS
                 },
-                "read_date": next((value for value in read_dates if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)), ""),
+                "read_date": next((value for value in read_dates if DATE_RE.fullmatch(value)), ""),
                 "structured": structured,
                 "my_notes": "\n\n".join(text for note in notes if (text := _user_notes(note["body"]))),
                 "judgments": [judgment for note in notes for judgment in _judgments(note["body"])],

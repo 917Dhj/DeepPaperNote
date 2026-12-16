@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+import write_research_memory
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "write_research_memory.py"
 
 CONTENT = {
@@ -115,3 +117,119 @@ def test_update_resolves_new_observation_evidence(tmp_path: Path, library: Path)
     result = write(tmp_path, library, "update", changes, sha(memory(library)))
     assert result.returncode == 0, result.stdout
     assert "- 新的观察\n  - 依据：[[Self_Instruct.zh-CN|Self-Instruct]]\n" in memory(library).read_text(encoding="utf-8")
+
+
+def test_resolve_evidence_exits_early_once_all_targets_are_found(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (vault / "Root_Paper.zh-CN.md").write_text("---\ntags: [papers/AI]\n---\n\n# Root Paper\n", encoding="utf-8")
+    for idx in range(5):
+        sub = vault / "Papers" / f"Sub{idx}"
+        sub.mkdir(parents=True)
+        (sub / f"Other_{idx}.md").write_text("# Other\n", encoding="utf-8")
+
+    visited: list[str] = []
+    real_walk = os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        for entry in real_walk(top, *args, **kwargs):
+            visited.append(entry[0])
+            yield entry
+
+    monkeypatch.setattr(write_research_memory.os, "walk", spy_walk)
+    resolved = write_research_memory._resolve_evidence(
+        vault, [{"text": "obs", "evidence": ["Root_Paper.zh-CN"]}]
+    )
+    assert resolved == [{"text": "obs", "evidence": [("Root_Paper.zh-CN", "Root Paper")]}]
+    assert visited == [str(vault)]
+
+
+def test_resolve_evidence_prunes_hidden_dirs_and_keeps_non_hidden_subfolders(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for hidden in (".obsidian", ".git", ".trash"):
+        folder = vault / hidden
+        folder.mkdir(exist_ok=True)
+        (folder / f"Hidden_{hidden[1:]}.md").write_text("# Should Not Match\n", encoding="utf-8")
+    nested = vault / "Reading" / "Sub"
+    nested.mkdir(parents=True)
+    (nested / "Nested_Note.md").write_text("---\ntags: [papers/AI]\n---\n\n# Nested Note\n", encoding="utf-8")
+
+    visited: list[str] = []
+    real_walk = os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        for entry in real_walk(top, *args, **kwargs):
+            visited.append(entry[0])
+            yield entry
+
+    monkeypatch.setattr(write_research_memory.os, "walk", spy_walk)
+    resolved = write_research_memory._resolve_evidence(
+        vault, [{"text": "obs", "evidence": ["Nested_Note"]}]
+    )
+    assert resolved == [{"text": "obs", "evidence": [("Nested_Note", "Nested Note")]}]
+    assert all(not any(part.startswith(".") for part in Path(d).relative_to(vault).parts) for d in visited)
+
+    with pytest.raises(write_research_memory.Refused, match="Hidden_trash"):
+        write_research_memory._resolve_evidence(vault, [{"text": "obs", "evidence": ["Hidden_trash"]}])
+
+
+def test_read_note_title_reads_prefix_chunk_and_handles_boundary_and_long_frontmatter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk_size = write_research_memory.TITLE_CHUNK_SIZE
+
+    # 1. Normal large note: only the first chunk is read.
+    large = tmp_path / "large.md"
+    large.write_text("---\ntags: [papers/AI]\n---\n\n# Large Paper Title\n\n" + ("body text\n" * 4000), encoding="utf-8")
+    chars_read = 0
+    real_open = Path.open
+
+    def counting_open(self, *args, **kwargs):
+        handle = real_open(self, *args, **kwargs)
+        if self != large:
+            return handle
+
+        class CountingHandle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return handle.__exit__(*exc)
+
+            def read(self, size=-1):
+                nonlocal chars_read
+                data = handle.read(size)
+                chars_read += len(data)
+                return data
+
+            def readline(self):
+                nonlocal chars_read
+                data = handle.readline()
+                chars_read += len(data)
+                return data
+
+        return CountingHandle()
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    assert write_research_memory._read_note_title(large) == "Large Paper Title"
+    assert chars_read == chunk_size
+    monkeypatch.undo()
+
+    # 2. H1 heading straddling the 4KB chunk boundary is not truncated.
+    straddle = tmp_path / "straddle.md"
+    prefix = "---\ntags: [papers/AI]\n---\n\n"
+    filler = "x" * (chunk_size - len(prefix) - 10) + "\n"
+    straddle.write_text(prefix + filler + "# Boundary Spanning Paper Title\n\nrest\n", encoding="utf-8")
+    assert write_research_memory._read_note_title(straddle) == "Boundary Spanning Paper Title"
+
+    # 3. Long frontmatter (>4KB) with a `# comment` does not hijack the title.
+    long_fm = tmp_path / "long_fm.md"
+    fm_body = "# yaml comment inside frontmatter\nnotes: " + ("a" * (chunk_size + 500)) + "\n"
+    long_fm.write_text(f"---\n{fm_body}---\n\n# Real Title After Long FM\n" + ("tail\n" * 2000), encoding="utf-8")
+    assert write_research_memory._read_note_title(long_fm) == "Real Title After Long FM"
+
+    # 4. Note without an H1 returns empty string (caller falls back to stem).
+    no_h1 = tmp_path / "no_h1.md"
+    no_h1.write_text("---\ntags: [papers/AI]\n---\n\nJust prose.\n", encoding="utf-8")
+    assert write_research_memory._read_note_title(no_h1) == ""
