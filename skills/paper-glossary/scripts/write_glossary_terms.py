@@ -29,6 +29,7 @@ from glossary_contracts import (
     GLOSSARY_OCCURRENCE_HEADING,
     GLOSSARY_TERM_TAG,
 )
+import glossary_library
 from glossary_library import (
     CONCEPT_FIELDS,
     _normalized_key,
@@ -324,7 +325,7 @@ def _bound_forms(entry: dict[str, Any], inventory_item: dict[str, Any]) -> list[
 
 def _validated_fresh_inventory(
     glossary: dict[str, Any], inventory: dict[str, Any], terms_dir: Path
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, Path]]:
     external = _inventory_by_term(inventory)
     entries = _entries_by_name(glossary)
     if set(entries) != set(external):
@@ -338,7 +339,8 @@ def _validated_fresh_inventory(
                 "surface_forms": _bound_forms(entry, item),
             }
         )
-    fresh_items = inspect_selected_terms(selected, terms_dir)
+    library_index = glossary_library.build_alias_index(terms_dir)
+    fresh_items = inspect_selected_terms(selected, terms_dir, alias_index=library_index)
     fresh = _inventory_by_term({"results": fresh_items})
     checked_fields = ("state", "link_stem", "missing_fields")
     for key, external_item in external.items():
@@ -349,7 +351,7 @@ def _validated_fresh_inventory(
         mismatch = mismatch or not _inventory_files_match(external_item, fresh_item)
         if mismatch:
             raise SystemExit(f"Inventory mismatch for term: {external_item['term']}")
-    return fresh
+    return fresh, library_index
 
 
 def _entry_patch(entry: dict[str, Any]) -> dict[str, Any]:
@@ -448,9 +450,8 @@ def _prepare_write_plans(
     root = terms_dir.expanduser().resolve()
     if root.exists() and not root.is_dir():
         raise SystemExit(f"Terms directory is not a directory: {root}")
-    fresh_inventory = _validated_fresh_inventory(glossary, inventory, root)
+    fresh_inventory, library_index = _validated_fresh_inventory(glossary, inventory, root)
     entries = _preflight_entries(glossary, fresh_inventory)
-    library_index = _library_build_alias_index(root)
     target_owners: dict[Path, str] = {}
     logical_owners: dict[str, str] = {}
     reserved: set[Path] = set()

@@ -614,3 +614,90 @@ def test_inventory_rejects_one_item_matching_multiple_files(tmp_path: Path) -> N
             [{"term": "Alpha", "surface_forms": ["Alpha", "Beta"]}],
             terms_dir,
         )
+
+
+def test_build_alias_index_enforces_symlink_containment_and_file_checks(
+    tmp_path: Path,
+) -> None:
+    terms_dir = tmp_path / "terms"
+    terms_dir.mkdir()
+    inside = terms_dir / "RealTerm.md"
+    inside.write_text(_note(name="RealTerm", aliases=["RT"], fields={}), encoding="utf-8")
+    in_root_link = terms_dir / "AliasLink.md"
+    in_root_link.symlink_to(inside)
+
+    index = build_alias_index(terms_dir)
+    assert index["realterm"] == inside.resolve()
+    assert index["rt"] == inside.resolve()
+    assert index["aliaslink"] == inside.resolve()
+
+    # Escaping symlink outside terms_dir must be rejected.
+    outside = tmp_path / "Outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    escape_link = terms_dir / "Escape.md"
+    escape_link.symlink_to(outside)
+    with pytest.raises(SystemExit, match="outside terms directory"):
+        build_alias_index(terms_dir)
+    escape_link.unlink()
+
+    # Broken symlink must be rejected.
+    broken_link = terms_dir / "Broken.md"
+    broken_link.symlink_to(terms_dir / "DoesNotExist.md")
+    with pytest.raises(SystemExit, match="Unable to resolve glossary note"):
+        build_alias_index(terms_dir)
+    broken_link.unlink()
+
+    # Directory named *.md must be rejected.
+    subdir = terms_dir / "Folder.md"
+    subdir.mkdir()
+    with pytest.raises(SystemExit, match="outside terms directory"):
+        build_alias_index(terms_dir)
+
+
+def test_build_alias_index_header_chunk_reading_and_large_headers(tmp_path: Path) -> None:
+    terms_dir = tmp_path / "terms"
+    terms_dir.mkdir()
+
+    # Large body note: indexing reads header chunk, full inspection reads body.
+    large_body = (
+        _note(
+            name="LargeNote",
+            aliases=["LN"],
+            fields={
+                "definition": "definition",
+                "elaboration": "elaboration",
+                "intuition": "intuition",
+                "confidence": GLOSSARY_CONFIDENCE_VALUES[0],
+            },
+        )
+        + ("\n- [[Paper]]：evidence\n" * 400)
+    )
+    (terms_dir / "LargeNote.md").write_text(large_body, encoding="utf-8")
+
+    # Heading placed beyond the 4096-character first chunk must still be indexed.
+    long_frontmatter_padding = "\n".join(f"note_{i}: padding_value" for i in range(250))
+    late_heading_note = (
+        f"---\n{long_frontmatter_padding}\naliases:\n  - \"LateAlias\"\n---\n\n"
+        + ("Intro prose. " * 400)
+        + "\n# LateHeading\n"
+    )
+    (terms_dir / "Late.md").write_text(late_heading_note, encoding="utf-8")
+
+    index = build_alias_index(terms_dir)
+    assert index["ln"] == (terms_dir / "LargeNote.md").resolve()
+    assert index["latealias"] == (terms_dir / "Late.md").resolve()
+    assert index["lateheading"] == (terms_dir / "Late.md").resolve()
+
+    inspected = inspect_selected_terms(
+        [{"term": "LN", "surface_forms": ["LN"]}],
+        terms_dir,
+    )
+    assert inspected[0]["state"] == "existing_complete"
+
+    # Unclosed frontmatter exceeding chunk size must still fail closed.
+    (terms_dir / "Unclosed.md").write_text(
+        f"---\n{long_frontmatter_padding}\n# NeverClosed\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="Unclosed frontmatter"):
+        build_alias_index(terms_dir)

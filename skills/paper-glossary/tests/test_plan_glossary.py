@@ -907,3 +907,118 @@ def test_triage_rejects_reviewed_artifact_from_another_paper(
 
     with pytest.raises(SystemExit, match="proposal|review"):
         _run_triage(tmp_path, monkeypatch, [name])
+
+
+def test_proposal_sha256_exact_stability_and_non_overlapping_sweep_parity() -> None:
+    from plan_glossary import (
+        _non_overlapping_matches,
+        _proposal_artifact,
+        _term_pattern,
+    )
+
+    records = [
+        {
+            "record_type": "section",
+            "section_id": "sec:1",
+            "kind": "body",
+            "title": "Method",
+            "page_start": 1,
+            "page_end": 2,
+            "text": (
+                "We introduce **Sparse Mixture of Experts** (SMoE) and **Rotary Position Embedding** (RoPE). "
+                "Using `KV Cache` and [FlashAttention](https://example.com/fa), SMoE scales by α."
+            ),
+        },
+        {
+            "record_type": "section",
+            "section_id": "sec:2",
+            "kind": "body",
+            "title": "Experiments",
+            "page_start": 3,
+            "page_end": 4,
+            "text": (
+                "Sparse Mixture of Experts outperforms Transformer Architecture and Transformer Architecture baselines. "
+                "Rotary Position Embedding improves long context with SMoE and RoPE."
+            ),
+        },
+    ]
+    manifest = {"paper_id": "stability-fixture", "raw_sections_path": "fixture.jsonl"}
+
+    first = _proposal_artifact(manifest, records)
+    second = _proposal_artifact(manifest, records)
+
+    assert first == second
+    assert (
+        first["provenance"]["proposal_sha256"]
+        == "4e9ab516ba261fd5a4fed0d53f42344f2a87b189540975dce09898b901f74651"
+    )
+
+    # Verify O(M) sweep matches O(M^2) reference on overlapping multi-form inputs.
+    def reference_non_overlapping(forms: list[str], text: str) -> list[tuple[int, int]]:
+        spans = {
+            (m.start(), m.end())
+            for form in forms
+            for m in _term_pattern(form).finditer(text)
+        }
+        selected: list[tuple[int, int]] = []
+        for start, end in sorted(spans, key=lambda s: (s[0], -(s[1] - s[0]), s[1])):
+            if any(start < se and ss < end for ss, se in selected):
+                continue
+            selected.append((start, end))
+        return selected
+
+    sample_text = "Alpha Beta Gamma and Alpha Beta and Beta Gamma and Alpha and Beta!"
+    forms = ["Alpha Beta Gamma", "Alpha Beta", "Beta Gamma", "Alpha", "Beta"]
+    assert _non_overlapping_matches(forms, sample_text) == reference_non_overlapping(
+        forms, sample_text
+    )
+
+
+def test_plan_unicode_re_ignorecase_prefilter_parity() -> None:
+    from plan_glossary import (
+        _find_occurrences_for_forms,
+        _non_overlapping_matches,
+        _term_pattern,
+    )
+
+    text = (
+        "Turkish \u0130ndex and \u0131ndex, Kelvin \u212aelvin, "
+        "long \u017fpan, German stra\u00dfe and \u1e9e, Greek \u03a3\u03c3\u03c2, "
+        "and fullwidth \uff32\uff45\uff21\uff43\uff54 alongside ReAct."
+    )
+    records = [
+        {
+            "record_type": "section",
+            "section_id": "sec:u",
+            "kind": "body",
+            "title": "Unicode",
+            "page_start": 1,
+            "page_end": 1,
+            "text": text,
+        }
+    ]
+
+    for forms in (
+        ["index"],
+        ["\u0130ndex"],
+        ["kelvin"],
+        ["span"],
+        ["ss"],
+        ["\u00df"],
+        ["\u03c3"],
+        ["ReAct", "\uff32\uff45\uff21\uff43\uff54"],
+    ):
+        expected = _non_overlapping_matches(forms, text)
+        expected_via_re = []
+        spans = {
+            (m.start(), m.end())
+            for form in forms
+            for m in _term_pattern(form).finditer(text)
+        }
+        for start, end in sorted(spans, key=lambda s: (s[0], -(s[1] - s[0]), s[1])):
+            if any(start < se and ss < end for ss, se in expected_via_re):
+                continue
+            expected_via_re.append((start, end))
+        assert expected == expected_via_re
+        occurrences, _ = _find_occurrences_for_forms(forms, records)
+        assert occurrences == len(expected_via_re)

@@ -2134,3 +2134,48 @@ def test_lint_rejects_missing_required_term_note_fields() -> None:
     assert "term_occurrence_reference_missing" in _codes(
         lint_term_file_text(good.replace("- [[CAD-MoE]]：方法 式(4)，第 3-6 页\n", "（暂无）\n"))
     )
+
+
+def test_prepare_write_plans_builds_alias_index_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import glossary_library
+
+    terms_dir = tmp_path / "terms"
+    terms_dir.mkdir()
+    (terms_dir / "Existing.md").write_text(
+        render_term_file({**ENTRY, "name": "Existing", "aliases": []}, "OldPaper"),
+        encoding="utf-8",
+    )
+    selected = [
+        {"term": "Existing", "surface_forms": ["Existing"]},
+        {"term": "FreshTerm", "surface_forms": ["FreshTerm"]},
+    ]
+    inventory = _inventory(inspect_selected_terms(selected, terms_dir))
+    entries = {
+        "entries": [
+            {"name": "Existing", "operation": "reuse", "occurrence": "new paper mention"},
+            {
+                "name": "FreshTerm",
+                "operation": "create",
+                "definition": "fresh definition",
+                "confidence": "\u9ad8",
+                "occurrence": "fresh paper mention",
+            },
+        ]
+    }
+
+    calls = 0
+    original_build = glossary_library.build_alias_index
+
+    def counting_build(path: Path) -> dict[str, Path]:
+        nonlocal calls
+        calls += 1
+        return original_build(path)
+
+    monkeypatch.setattr(glossary_library, "build_alias_index", counting_build)
+
+    plans = writer_module._prepare_write_plans(entries, inventory, terms_dir, "PaperTwo")
+
+    assert calls == 1
+    assert [plan["result"]["name"] for plan in plans] == ["Existing", "FreshTerm"]

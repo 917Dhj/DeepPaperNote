@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -39,6 +40,24 @@ def obsidian_safe_link_stem(value: str) -> str:
 
 
 OPTIONAL_CONCEPT_FIELDS = ("elaboration", "intuition", "distinction")
+
+_INDEX_CHUNK_CHARS = 4096
+_FRONTMATTER_OPEN_RE = re.compile(r"\A---[ \t]*(?:\r?\n|$)")
+_FRONTMATTER_CLOSE_RE = re.compile(r"(?m)^---[ \t]*\r?$")
+_ALIASES_KEY_RE = re.compile(r"^aliases\s*:(.*)$")
+_ALIASES_ITEM_RE = re.compile(r"^[ \t]+-[ \t]+(.+?)[ \t]*$")
+_HEADING_H1_RE = re.compile(r"(?m)^#\s+(.+?)\s*$")
+_CONCEPT_HEADING_RE = re.compile(
+    rf"(?m)^##\s+{re.escape(GLOSSARY_CONCEPT_HEADING)}\s*$(?:\r?\n)?"
+)
+_NEXT_H2_RE = re.compile(r"(?m)^##\s+")
+_CONCEPT_FIELD_PATTERNS = {
+    field: re.compile(rf"(?m)^[ \t]*(?:-[ \t]*)?{re.escape(label)}[ \t]*\S")
+    for field, label in CONCEPT_FIELDS.items()
+}
+_CONFIDENCE_LINE_RE = re.compile(
+    rf"(?m)^\s*(?:-\s*)?{re.escape(CONCEPT_FIELDS['confidence'])}"
+)
 
 
 def _decode_frontmatter_scalar(value: str) -> str:
@@ -120,14 +139,14 @@ def _split_inline_aliases(content: str) -> list[str]:
 
 
 def _frontmatter_block(text: str, source: Path | None = None) -> str | None:
-    opening = re.match(r"\A---[ \t]*(?:\r?\n|$)", text)
+    opening = _FRONTMATTER_OPEN_RE.match(text)
     if opening is None:
         return None
-    closing = re.search(r"(?m)^---[ \t]*\r?$", text[opening.end() :])
+    closing = _FRONTMATTER_CLOSE_RE.search(text, opening.end())
     if closing is None:
         location = f" in {source}" if source is not None else ""
         raise SystemExit(f"Unclosed frontmatter{location}.")
-    return text[opening.end() : opening.end() + closing.start()]
+    return text[opening.end() : closing.start()]
 
 
 def read_frontmatter_aliases(text: str, source: Path | None = None) -> list[str]:
@@ -138,7 +157,7 @@ def read_frontmatter_aliases(text: str, source: Path | None = None) -> list[str]
     declarations = [
         (index, match.group(1).strip())
         for index, line in enumerate(lines)
-        if (match := re.match(r"^aliases\s*:(.*)$", line))
+        if (match := _ALIASES_KEY_RE.match(line))
     ]
     if not declarations:
         return []
@@ -160,7 +179,7 @@ def read_frontmatter_aliases(text: str, source: Path | None = None) -> list[str]
             continue
         if not line.startswith((" ", "\t")):
             break
-        item = re.match(r"^[ \t]+-[ \t]+(.+?)[ \t]*$", line)
+        item = _ALIASES_ITEM_RE.match(line)
         if item is None:
             raise SystemExit(f"Unsupported aliases metadata{location}: expected list items.")
         aliases.append(_decode_frontmatter_scalar(item.group(1)))
@@ -168,7 +187,7 @@ def read_frontmatter_aliases(text: str, source: Path | None = None) -> list[str]
 
 
 def read_heading_name(text: str) -> str:
-    match = re.search(r"(?m)^#\s+(.+?)\s*$", text)
+    match = _HEADING_H1_RE.search(text)
     return normalize_whitespace(match.group(1)) if match else ""
 
 
@@ -183,19 +202,62 @@ def read_glossary_note(path: Path) -> str:
         raise SystemExit(f"Unable to read glossary note {path}: {exc}") from None
 
 
+def _read_glossary_header(path: Path) -> str:
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            chunks: list[str] = []
+            text = ""
+            while True:
+                chunk = handle.read(_INDEX_CHUNK_CHARS)
+                eof = not chunk
+                if chunk:
+                    chunks.append(chunk)
+                    text = chunk if len(chunks) == 1 else "".join(chunks)
+                if eof:
+                    return text
+                opening = _FRONTMATTER_OPEN_RE.match(text)
+                frontmatter_ready = True
+                if opening is not None:
+                    if opening.end() == len(text):
+                        frontmatter_ready = False
+                    else:
+                        closing = _FRONTMATTER_CLOSE_RE.search(text, opening.end())
+                        if closing is None or closing.end() == len(text):
+                            frontmatter_ready = False
+                if frontmatter_ready:
+                    heading = _HEADING_H1_RE.search(text)
+                    if heading is not None and heading.end() < len(text):
+                        return text
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"Unable to read glossary note {path}: {exc}") from None
+
+
+def _is_markdown_entry_name(name: str) -> bool:
+    return name.casefold().endswith(".md") if os.name == "nt" else name.endswith(".md")
+
+
 def build_alias_index(terms_dir: Path) -> dict[str, Path]:
     index: dict[str, Path] = {}
     root = terms_dir.expanduser().resolve()
     if not root.is_dir():
         return index
-    for unresolved in sorted(root.glob("*.md"), key=lambda item: item.name.casefold()):
-        try:
-            path = unresolved.resolve(strict=True)
-        except OSError as exc:
-            raise SystemExit(f"Unable to resolve glossary note {unresolved}: {exc}") from None
-        if not path.is_relative_to(root) or not path.is_file():
-            raise SystemExit(f"Glossary note resolves outside terms directory: {unresolved}")
-        text = read_glossary_note(path)
+    with os.scandir(root) as scanner:
+        entries = [entry for entry in scanner if _is_markdown_entry_name(entry.name)]
+    entries.sort(key=lambda item: item.name.casefold())
+    for entry in entries:
+        unresolved = Path(entry.path)
+        if entry.is_symlink():
+            try:
+                path = unresolved.resolve(strict=True)
+            except OSError as exc:
+                raise SystemExit(f"Unable to resolve glossary note {unresolved}: {exc}") from None
+            if not path.is_relative_to(root) or not path.is_file():
+                raise SystemExit(f"Glossary note resolves outside terms directory: {unresolved}")
+        else:
+            if not entry.is_file(follow_symlinks=False):
+                raise SystemExit(f"Glossary note resolves outside terms directory: {unresolved}")
+            path = unresolved
+        text = _read_glossary_header(path)
         keys = {_normalized_key(unresolved.stem)}
         keys.update(_normalized_key(alias) for alias in read_frontmatter_aliases(text, path))
         heading = read_heading_name(text)
@@ -212,13 +274,11 @@ def build_alias_index(terms_dir: Path) -> dict[str, Path]:
 
 
 def _section_bounds(text: str) -> tuple[int, int] | None:
-    heading = re.search(
-        rf"(?m)^##\s+{re.escape(GLOSSARY_CONCEPT_HEADING)}\s*$(?:\r?\n)?", text
-    )
+    heading = _CONCEPT_HEADING_RE.search(text)
     if heading is None:
         return None
-    following = re.search(r"(?m)^##\s+", text[heading.end() :])
-    end = heading.end() + following.start() if following else len(text)
+    following = _NEXT_H2_RE.search(text, heading.end())
+    end = following.start() if following else len(text)
     return heading.end(), end
 
 
@@ -233,7 +293,11 @@ def missing_concept_fields(text: str) -> list[str]:
     if bounds is None:
         return list(CONCEPT_FIELDS)
     section = text[bounds[0] : bounds[1]]
-    return [field for field, label in CONCEPT_FIELDS.items() if not _field_present(section, label)]
+    return [
+        field
+        for field, pattern in _CONCEPT_FIELD_PATTERNS.items()
+        if pattern.search(section) is None
+    ]
 
 
 def note_state(text: str) -> tuple[str, list[str]]:
@@ -277,9 +341,7 @@ def add_missing_concept_fields(text: str, patch: dict[str, Any]) -> tuple[str, l
 
     start, end = bounds
     section = text[start:end]
-    existing_confidence = re.search(
-        rf"(?m)^\s*(?:-\s*)?{re.escape(CONCEPT_FIELDS['confidence'])}", section
-    )
+    existing_confidence = _CONFIDENCE_LINE_RE.search(section)
     optional_fields = [field for field in OPTIONAL_CONCEPT_FIELDS if field in fields_added]
     confidence_fields = [field for field in ("confidence",) if field in fields_added]
     definition_fields = [field for field in ("definition",) if field in fields_added]
@@ -316,8 +378,13 @@ def _surface_forms(item: dict[str, Any]) -> list[str]:
     return forms
 
 
-def inspect_selected_terms(selected: list[dict[str, Any]], terms_dir: Path) -> list[dict[str, Any]]:
-    index = build_alias_index(terms_dir)
+def inspect_selected_terms(
+    selected: list[dict[str, Any]],
+    terms_dir: Path,
+    *,
+    alias_index: dict[str, Path] | None = None,
+) -> list[dict[str, Any]]:
+    index = build_alias_index(terms_dir) if alias_index is None else alias_index
     results: list[dict[str, Any]] = []
     for item in selected:
         if not isinstance(item, dict):
