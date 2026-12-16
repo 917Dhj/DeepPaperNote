@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pytest
+import locate_zotero_attachment
 from _zotero_local import (
     HttpResult,
     ZoteroLocalClient,
@@ -674,3 +675,161 @@ def test_lookup_rejects_group_select_link_instead_of_dropping_library_scope() ->
     assert result["status"] == "error"
     assert result["error"]["code"] == "zotero_unsupported_library"
     assert [call["path"] for call in calls] == ["/api/"]
+
+
+def test_attach_local_pdf_priority_prunes_lower_priority_http_probes(tmp_path: Path) -> None:
+    supp_pdf = tmp_path / "supp.pdf"
+    linked_pdf = tmp_path / "linked.pdf"
+    main_pdf = tmp_path / "main.pdf"
+    supp_pdf.write_bytes(b"%PDF-1.4\n")
+    linked_pdf.write_bytes(b"%PDF-1.4\n")
+    main_pdf.write_bytes(b"%PDF-1.4\n")
+
+    routes = base_routes()
+    routes["/api/users/0/items/PARENT01"] = json_result(zotero_item())
+    routes["/api/users/0/items/PARENT01/children"] = json_result(
+        [
+            zotero_attachment(
+                "ATTACH01",
+                filename=supp_pdf.name,
+                title="Supplementary Information.pdf",
+                link_mode="imported_file",
+            ),
+            zotero_attachment(
+                "ATTACH02",
+                filename=linked_pdf.name,
+                title="Full Text PDF",
+                link_mode="linked_file",
+            ),
+            zotero_attachment(
+                "ATTACH03",
+                filename=main_pdf.name,
+                title="Full Text PDF",
+                link_mode="imported_file",
+            ),
+        ]
+    )
+    routes["/api/users/0/items/ATTACH01/file/view/url"] = text_result(supp_pdf.as_uri())
+    routes["/api/users/0/items/ATTACH02/file/view/url"] = text_result(linked_pdf.as_uri())
+    routes["/api/users/0/items/ATTACH03/file/view/url"] = text_result(main_pdf.as_uri())
+    transport, calls = routed_transport(routes)
+
+    result = lookup_zotero_local("PARENT01", client=ZoteroLocalClient(transport=transport))
+
+    assert result["status"] == "match"
+    assert result["record"]["zotero_attachment_status"] == "available"
+    assert result["record"]["zotero_attachment_key"] == "ATTACH03"
+    assert result["record"]["local_pdf_path"] == str(main_pdf.resolve())
+    file_url_probes = [
+        call["path"] for call in calls if call["path"].endswith("/file/view/url")
+    ]
+    assert file_url_probes == ["/api/users/0/items/ATTACH03/file/view/url"]
+
+
+def test_attach_local_pdf_priority_pruning_preserves_equal_priority_tie_detection(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.pdf"
+    second = tmp_path / "second.pdf"
+    supp = tmp_path / "supp.pdf"
+    first.write_bytes(b"%PDF-1.4\n")
+    second.write_bytes(b"%PDF-1.4\n")
+    supp.write_bytes(b"%PDF-1.4\n")
+
+    routes = base_routes()
+    routes["/api/users/0/items/PARENT01"] = json_result(zotero_item())
+    routes["/api/users/0/items/PARENT01/children"] = json_result(
+        [
+            zotero_attachment(
+                "ATTACH01",
+                filename=supp.name,
+                title="Supplementary Material",
+                link_mode="imported_file",
+            ),
+            zotero_attachment("ATTACH02", filename=first.name, link_mode="imported_file"),
+            zotero_attachment("ATTACH03", filename=second.name, link_mode="imported_file"),
+        ]
+    )
+    routes["/api/users/0/items/ATTACH01/file/view/url"] = text_result(supp.as_uri())
+    routes["/api/users/0/items/ATTACH02/file/view/url"] = text_result(first.as_uri())
+    routes["/api/users/0/items/ATTACH03/file/view/url"] = text_result(second.as_uri())
+    transport, calls = routed_transport(routes)
+
+    result = lookup_zotero_local("PARENT01", client=ZoteroLocalClient(transport=transport))
+
+    assert result["status"] == "match"
+    assert result["record"]["zotero_attachment_status"] == "ambiguous"
+    assert "local_pdf_path" not in result["record"]
+    file_url_probes = [
+        call["path"] for call in calls if call["path"].endswith("/file/view/url")
+    ]
+    assert file_url_probes == [
+        "/api/users/0/items/ATTACH02/file/view/url",
+        "/api/users/0/items/ATTACH03/file/view/url",
+    ]
+
+
+def test_attach_local_pdf_falls_back_to_next_priority_when_highest_is_missing(
+    tmp_path: Path,
+) -> None:
+    linked = tmp_path / "linked.pdf"
+    supp = tmp_path / "supp.pdf"
+    linked.write_bytes(b"%PDF-1.4\n")
+    supp.write_bytes(b"%PDF-1.4\n")
+
+    routes = base_routes()
+    routes["/api/users/0/items/PARENT01"] = json_result(zotero_item())
+    routes["/api/users/0/items/PARENT01/children"] = json_result(
+        [
+            zotero_attachment("ATTACH01", filename="missing.pdf", link_mode="imported_file"),
+            zotero_attachment("ATTACH02", filename=linked.name, link_mode="linked_file"),
+            zotero_attachment(
+                "ATTACH03",
+                filename=supp.name,
+                title="Appendix PDF",
+                link_mode="imported_file",
+            ),
+        ]
+    )
+    routes["/api/users/0/items/ATTACH01/file/view/url"] = text_result(
+        (tmp_path / "missing.pdf").as_uri()
+    )
+    routes["/api/users/0/items/ATTACH02/file/view/url"] = text_result(linked.as_uri())
+    routes["/api/users/0/items/ATTACH03/file/view/url"] = text_result(supp.as_uri())
+    transport, calls = routed_transport(routes)
+
+    result = lookup_zotero_local("PARENT01", client=ZoteroLocalClient(transport=transport))
+
+    assert result["status"] == "match"
+    assert result["record"]["zotero_attachment_status"] == "available"
+    assert result["record"]["zotero_attachment_key"] == "ATTACH02"
+    assert result["record"]["local_pdf_path"] == str(linked.resolve())
+    file_url_probes = [
+        call["path"] for call in calls if call["path"].endswith("/file/view/url")
+    ]
+    assert file_url_probes == [
+        "/api/users/0/items/ATTACH01/file/view/url",
+        "/api/users/0/items/ATTACH02/file/view/url",
+    ]
+
+
+def test_locate_zotero_attachment_scandir_matches_exact_and_casefold_pdf(
+    tmp_path: Path,
+) -> None:
+    storage = tmp_path / "storage"
+    dir_a = storage / "AAAA1111"
+    dir_b = storage / "BBBB2222"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    (dir_a / "notes.txt").write_text("not a pdf", encoding="utf-8")
+    upper_pdf = dir_b / "TargetPaper.PDF"
+    upper_pdf.write_bytes(b"%PDF-1.4\n")
+
+    found_dir, found_path = locate_zotero_attachment.locate_attachment(
+        "",
+        "targetpaper.pdf",
+        [storage],
+    )
+
+    assert found_dir == dir_b
+    assert found_path == upper_pdf

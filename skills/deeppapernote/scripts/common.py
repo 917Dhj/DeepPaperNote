@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import re
+import stat
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -132,26 +134,56 @@ def slugify_filename(text: str) -> str:
     return text or "paper_note"
 
 
+_SHELL_ASSIGNMENT_RE = re.compile(r"^(?:export\s+)?([^=\s]+)=(.*)$")
+_SHELL_CONFIG_CACHE_LOCK = threading.Lock()
+_SHELL_CONFIG_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+
+
+def _load_shell_config(path: Path) -> dict[str, str] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    path_str = str(path)
+    cache_key = (path_str, st.st_mtime_ns, st.st_size)
+    with _SHELL_CONFIG_CACHE_LOCK:
+        cached = _SHELL_CONFIG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except Exception:
+        return None
+    parsed: dict[str, str] = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _SHELL_ASSIGNMENT_RE.match(line)
+        if not match:
+            continue
+        key = match.group(1)
+        value = match.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        parsed[key] = value.strip()
+    with _SHELL_CONFIG_CACHE_LOCK:
+        stale_keys = [k for k in _SHELL_CONFIG_CACHE if k[0] == path_str and k != cache_key]
+        for k in stale_keys:
+            del _SHELL_CONFIG_CACHE[k]
+        if len(_SHELL_CONFIG_CACHE) >= 64:
+            _SHELL_CONFIG_CACHE.clear()
+        _SHELL_CONFIG_CACHE[cache_key] = parsed
+    return parsed
+
+
 def shell_config_value(name: str) -> str:
-    pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}=(.*)$")
     for path in SHELL_CONFIG_FILES:
-        if not path.exists() or not path.is_file():
-            continue
-        try:
-            lines = path.read_text(encoding="utf-8-sig").splitlines()
-        except Exception:
-            continue
-        for raw_line in reversed(lines):
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            match = pattern.match(line)
-            if not match:
-                continue
-            value = match.group(1).strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-                value = value[1:-1]
-            return value.strip()
+        values = _load_shell_config(path)
+        if values is not None and name in values:
+            return values[name]
     return ""
 
 

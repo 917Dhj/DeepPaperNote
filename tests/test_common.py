@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1151,3 +1153,206 @@ def test_resolve_reference_arxiv_url_survives_arxiv_failure(monkeypatch) -> None
     assert resolved["paper_id"] == "arxiv:2501.00001"
     assert resolved["pdf_url"] == "https://arxiv.org/pdf/2501.00001.pdf"
     assert resolved["identity_confidence"] == "high"
+
+
+def test_collect_metadata_observations_runs_hosts_concurrently_serializes_per_host_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = threading.Lock()
+    first_call_barrier = threading.Barrier(4, timeout=3.0)
+    host_started: set[str] = set()
+    inflight_by_host: dict[str, int] = {}
+    max_inflight_by_host: dict[str, int] = {}
+    calls_by_host: dict[str, list[str]] = {}
+    global_inflight = 0
+    global_max_inflight = 0
+
+    host_delays = {
+        "crossref": 0.08,
+        "openalex": 0.05,
+        "semanticscholar": 0.02,
+        "arxiv": 0.06,
+    }
+    sequential_sleep_total = sum(delay * 2 for delay in host_delays.values())
+
+    def track_call(host: str, kind: str) -> None:
+        nonlocal global_inflight, global_max_inflight
+        wait_on_barrier = False
+        with lock:
+            if host not in host_started:
+                host_started.add(host)
+                wait_on_barrier = True
+            inflight_by_host[host] = inflight_by_host.get(host, 0) + 1
+            max_inflight_by_host[host] = max(
+                max_inflight_by_host.get(host, 0),
+                inflight_by_host[host],
+            )
+            calls_by_host.setdefault(host, []).append(kind)
+            global_inflight += 1
+            global_max_inflight = max(global_max_inflight, global_inflight)
+        if wait_on_barrier:
+            first_call_barrier.wait()
+        time.sleep(host_delays[host])
+
+    def finish_call(host: str) -> None:
+        nonlocal global_inflight
+        with lock:
+            inflight_by_host[host] -= 1
+            global_inflight -= 1
+
+    title = "Concurrent Metadata Paper"
+    doi = "10.1234/concurrent"
+    arxiv_id = "2501.12345"
+
+    def fake_crossref_doi(value: str) -> dict[str, object]:
+        track_call("crossref", "doi")
+        try:
+            return {"title": title, "doi": value, "metadata_sources": ["crossref"]}
+        finally:
+            finish_call("crossref")
+
+    def fake_crossref_title(value: str, *, limit: int = 5) -> list[dict[str, object]]:
+        track_call("crossref", "title")
+        try:
+            return [{"title": value, "doi": doi, "metadata_sources": ["crossref"]}]
+        finally:
+            finish_call("crossref")
+
+    def fake_openalex_doi(value: str) -> dict[str, object]:
+        track_call("openalex", "doi")
+        try:
+            return {"title": title, "doi": value, "metadata_sources": ["openalex"]}
+        finally:
+            finish_call("openalex")
+
+    def fake_openalex_title(value: str, *, limit: int = 5) -> list[dict[str, object]]:
+        track_call("openalex", "title")
+        try:
+            return [{"title": value, "doi": doi, "metadata_sources": ["openalex"]}]
+        finally:
+            finish_call("openalex")
+
+    def fake_semantic_scholar(query: str, *, limit: int = 5) -> list[dict[str, object]]:
+        kind = "doi" if query == doi else "title"
+        track_call("semanticscholar", kind)
+        try:
+            return [{"title": title, "doi": doi, "metadata_sources": ["semantic_scholar"]}]
+        finally:
+            finish_call("semanticscholar")
+
+    def fake_arxiv(*, search_query: str = "", id_list: str = "", max_results: int = 10) -> list[dict[str, object]]:
+        kind = "arxiv_id" if id_list else "title"
+        track_call("arxiv", kind)
+        try:
+            return [{"title": title, "arxiv_id": arxiv_id, "metadata_sources": ["arxiv"]}]
+        finally:
+            finish_call("arxiv")
+
+    monkeypatch.setattr(_metadata_sources, "fetch_crossref_by_doi", fake_crossref_doi)
+    monkeypatch.setattr(_metadata_sources, "search_crossref_by_title", fake_crossref_title)
+    monkeypatch.setattr(_metadata_sources, "fetch_openalex_by_doi", fake_openalex_doi)
+    monkeypatch.setattr(_metadata_sources, "search_openalex_by_title", fake_openalex_title)
+    monkeypatch.setattr(_metadata_sources, "search_semantic_scholar", fake_semantic_scholar)
+    monkeypatch.setattr(_metadata_sources, "safe_fetch_arxiv_entries", fake_arxiv)
+
+    started = time.perf_counter()
+    observations = _metadata_sources.collect_metadata_observations(
+        {"doi": doi, "arxiv_id": arxiv_id, "title": title}
+    )
+    elapsed = time.perf_counter() - started
+
+    assert global_max_inflight == 4
+    assert elapsed < sequential_sleep_total * 0.75
+    assert max_inflight_by_host == {
+        "crossref": 1,
+        "openalex": 1,
+        "semanticscholar": 1,
+        "arxiv": 1,
+    }
+    assert calls_by_host == {
+        "crossref": ["doi", "title"],
+        "openalex": ["doi", "title"],
+        "semanticscholar": ["doi", "title"],
+        "arxiv": ["arxiv_id", "title"],
+    }
+    assert [(obs["provider"], obs["retrieved_by"]["kind"]) for obs in observations] == [
+        ("crossref", "doi"),
+        ("openalex", "doi"),
+        ("semantic_scholar", "doi"),
+        ("arxiv", "arxiv_id"),
+        ("semantic_scholar", "title"),
+        ("openalex", "title"),
+        ("crossref", "title"),
+        ("arxiv", "title"),
+    ]
+    assert observations[-1]["relation"] == {
+        "kind": "arxiv_lookup",
+        "match_kind": "title",
+        "match_resolution": "unique_exact",
+    }
+
+
+def test_shell_config_value_caches_reads_and_invalidates_on_size_and_mtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rc_first = tmp_path / ".zshenv"
+    rc_second = tmp_path / ".zshrc"
+    rc_first.write_text(
+        "\n".join(
+            [
+                "# comment",
+                'export DEEPPAPERNOTE_OUTPUT_DIR="tmp/initial"',
+                "DEEPPAPERNOTE_WORKSPACE_OUTPUT_DIR='ws_dir'",
+                'export SEMANTIC_SCHOLAR_API_KEY="key_v1"',
+                'export SHADOWED_VAR="first"',
+                'export SHADOWED_VAR=""',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_second.write_text(
+        'export SHADOWED_VAR="from_second"\nexport ONLY_IN_SECOND="ok"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(common, "SHELL_CONFIG_FILES", [rc_first, rc_second])
+    common._SHELL_CONFIG_CACHE.clear()
+
+    real_read_text = Path.read_text
+    read_counts: dict[Path, int] = {}
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        read_counts[self] = read_counts.get(self, 0) + 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    assert common.shell_config_value("DEEPPAPERNOTE_OUTPUT_DIR") == "tmp/initial"
+    assert common.shell_config_value("DEEPPAPERNOTE_WORKSPACE_OUTPUT_DIR") == "ws_dir"
+    assert common.shell_config_value("SEMANTIC_SCHOLAR_API_KEY") == "key_v1"
+    assert common.shell_config_value("SHADOWED_VAR") == ""
+    assert common.shell_config_value("ONLY_IN_SECOND") == "ok"
+    assert common.shell_config_value("NON_EXISTENT_VAR") == ""
+    assert read_counts == {rc_first: 1, rc_second: 1}
+
+    # Size change with identical mtime invalidates cache immediately.
+    orig_stat = rc_first.stat()
+    rc_first.write_text(
+        'export DEEPPAPERNOTE_OUTPUT_DIR="tmp/longer_path_value"\n',
+        encoding="utf-8",
+    )
+    os.utime(rc_first, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    assert common.shell_config_value("DEEPPAPERNOTE_OUTPUT_DIR") == "tmp/longer_path_value"
+    assert read_counts[rc_first] == 2
+
+    # Mtime change with identical file size invalidates cache immediately.
+    sized_stat = rc_first.stat()
+    rc_first.write_text(
+        'export DEEPPAPERNOTE_OUTPUT_DIR="tmp/mtime_bounced_val"\n',
+        encoding="utf-8",
+    )
+    assert rc_first.stat().st_size == sized_stat.st_size
+    os.utime(rc_first, ns=(sized_stat.st_atime_ns, sized_stat.st_mtime_ns + 5_000_000))
+    assert common.shell_config_value("DEEPPAPERNOTE_OUTPUT_DIR") == "tmp/mtime_bounced_val"
+    assert read_counts[rc_first] == 3
