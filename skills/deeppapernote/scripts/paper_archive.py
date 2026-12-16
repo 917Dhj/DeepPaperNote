@@ -38,7 +38,7 @@ ARXIV = re.compile(r"(?:arxiv[:/\s]+|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v
 DOI = re.compile(r'10\.\d{4,9}/[^\s<>"]+', re.I)
 
 
-def safe_path(root: Path, value: str) -> Path:
+def safe_path(root: Path, value: str, *, root_resolved: Path | None = None) -> Path:
     raw = str(value)
     if (
         not raw
@@ -49,7 +49,8 @@ def safe_path(root: Path, value: str) -> Path:
     ):
         raise ArchiveError("unsafe_archive_path", [raw])
     target = root / raw
-    if target.is_symlink() or not target.resolve().is_relative_to(root.resolve()):
+    base_resolved = root_resolved if root_resolved is not None else root.resolve()
+    if target.is_symlink() or not target.resolve().is_relative_to(base_resolved):
         raise ArchiveError("unsafe_archive_path", [target])
     return target
 
@@ -137,8 +138,32 @@ def pdf_identity(path: Path) -> dict:
     return {"identifiers": ids, "arxiv_id": arxiv[1] if arxiv else "", "text": text}
 
 
-def verify_pdf(path: Path, record: dict, *, exact_version: bool = False) -> dict:
+def _cached_sha256(path: Path, resolved_path: Path, cache: dict[Path, str] | None) -> str:
+    if cache is not None and resolved_path in cache:
+        return cache[resolved_path]
+    digest = sha256(path)
+    if cache is not None:
+        cache[resolved_path] = digest
+    return digest
+
+
+def _cached_pdf_identity(path: Path, resolved_path: Path, cache: dict[Path, dict] | None) -> dict:
+    if cache is not None and resolved_path in cache:
+        return cache[resolved_path]
     observed = pdf_identity(path)
+    if cache is not None:
+        cache[resolved_path] = observed
+    return observed
+
+
+def verify_pdf(
+    path: Path,
+    record: dict,
+    *,
+    exact_version: bool = False,
+    observed_identity: dict | None = None,
+) -> dict:
+    observed = observed_identity if observed_identity is not None else pdf_identity(path)
     expected = work_identity(record)
     a, b = observed["identifiers"], expected["identifiers"]
     if any(a[k] != b[k] for k in set(a) & set(b)):
@@ -172,7 +197,12 @@ def verify_pdf(path: Path, record: dict, *, exact_version: bool = False) -> dict
     return observed
 
 
-def source_details(record: dict, pdf_path: Path | None = None) -> dict:
+def source_details(
+    record: dict,
+    pdf_path: Path | None = None,
+    *,
+    observed_identity: dict | None = None,
+) -> dict:
     manifestation = (
         record.get("source_manifestation", {})
         or (record.get("identity_contract", {}) or {}).get("source_manifestation", {})
@@ -185,7 +215,9 @@ def source_details(record: dict, pdf_path: Path | None = None) -> dict:
     )
     if match and not re.search(r"v\d+$", arxiv):
         arxiv = match[1]
-    if pdf_path:
+    if observed_identity is not None:
+        arxiv = observed_identity.get("arxiv_id") or arxiv
+    elif pdf_path:
         try:
             observed = pdf_identity(pdf_path)
             arxiv = observed["arxiv_id"] or arxiv
@@ -198,11 +230,12 @@ def source_details(record: dict, pdf_path: Path | None = None) -> dict:
     }
 
 
-def read_record(directory: Path) -> dict | None:
+def read_record(directory: Path, *, directory_resolved: Path | None = None) -> dict | None:
     path = directory / SIDECAR
     if not path.exists() and not path.is_symlink():
         return None
-    safe_path(directory, SIDECAR)
+    dir_resolved = directory_resolved if directory_resolved is not None else directory.resolve()
+    safe_path(directory, SIDECAR, root_resolved=dir_resolved)
     try:
         record = json.loads(path.read_text(encoding="utf-8-sig"))
         if (
@@ -210,12 +243,11 @@ def read_record(directory: Path) -> dict | None:
             or record.get("artifact_type") != "deeppapernote_paper_directory"
         ):
             raise ValueError()
-        record = copy.deepcopy(record)
         if record.get("schema_version") == 1:
             digest = record["source_sha256"]
             record["sources"] = {
                 digest: {
-                    "notes": copy.deepcopy(record.get("notes", {})),
+                    "notes": record.get("notes", {}),
                     "note_stem": record["note_stem"],
                     "asset_subdir": "images",
                 }
@@ -251,7 +283,7 @@ def read_record(directory: Path) -> dict | None:
                     raise ValueError()
         if Path(record["note_stem"]).name != record["note_stem"]:
             raise ValueError()
-        safe_path(directory, record["note_stem"])
+        safe_path(directory, record["note_stem"], root_resolved=dir_resolved)
         for digest, source in record["sources"].items():
             if (
                 not HASH.fullmatch(digest)
@@ -260,20 +292,20 @@ def read_record(directory: Path) -> dict | None:
             ):
                 raise ValueError()
             if source.get("pdf_path"):
-                safe_path(directory, source["pdf_path"])
+                safe_path(directory, source["pdf_path"], root_resolved=dir_resolved)
             if source.get("note_stem"):
                 if Path(source["note_stem"]).name != source["note_stem"]:
                     raise ValueError()
-                safe_path(directory, source["note_stem"])
+                safe_path(directory, source["note_stem"], root_resolved=dir_resolved)
             if source.get("asset_subdir"):
-                safe_path(directory, source["asset_subdir"])
+                safe_path(directory, source["asset_subdir"], root_resolved=dir_resolved)
             for language, note in source["notes"].items():
                 if language not in ("en", "zh-CN") or not isinstance(note, dict):
                     raise ValueError()
                 filename = note.get("filename", "")
                 if Path(filename).name != filename or not filename.endswith(".md"):
                     raise ValueError()
-                safe_path(directory, filename)
+                safe_path(directory, filename, root_resolved=dir_resolved)
                 if not HASH.fullmatch(str(note.get("note_sha256", ""))):
                     raise ValueError()
         return record
@@ -371,48 +403,86 @@ def archive_lock(vault: Path):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def directory_candidates(vault: Path, record: dict, digest: str = "", name: str = "") -> list[dict]:
+def directory_candidates(
+    vault: Path,
+    record: dict,
+    digest: str = "",
+    name: str = "",
+    *,
+    pdf_digests: dict[Path, str] | None = None,
+    pdf_identities: dict[Path, dict] | None = None,
+) -> list[dict]:
     work = work_identity(record)
+    vault_resolved = vault.resolve()
+    work_title_norm = normalized_title(work["title"])
+    target_titles = {normalized_title(name), work_title_norm} - {""}
     matches = []
-    for directory in sorted(p for p in vault.rglob("*") if p.is_dir() and not p.is_symlink()):
-        if not directory.resolve().is_relative_to(vault.resolve()):
+    first = True
+    for root_str, dirnames, filenames in os.walk(vault, topdown=True, followlinks=False):
+        directory = Path(root_str)
+        filename_set = set(filenames)
+        has_sidecar = SIDECAR in filename_set or SIDECAR in dirnames
+        if first:
+            first = False
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not (directory / d).is_symlink()
+            )
             continue
-        title_match = normalized_title(directory.name) in {
-            normalized_title(name),
-            normalized_title(work["title"]),
-        } - {""}
-        try:
-            registry = read_record(directory)
-        except ArchiveError:
-            if title_match:
-                matches.append(
-                    {
-                        "path": str(directory),
-                        "confidence": "invalid",
-                        "pdf_count": len(list(directory.glob("*.pdf"))),
-                        "note_count": len(list(directory.glob("*.md"))),
-                    }
-                )
+        dir_resolved = directory.resolve()
+        if not dir_resolved.is_relative_to(vault_resolved):
+            dirnames[:] = []
             continue
+        is_paper_dir = has_sidecar or any(
+            marker in filename_set
+            for marker in (
+                f"{directory.name}.md",
+                f"{directory.name}.zh-CN.md",
+                f"{directory.name}.en.md",
+            )
+        )
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and not (is_paper_dir and d == "images")
+            and not (directory / d).is_symlink()
+        )
+        title_match = normalized_title(directory.name) in target_titles
+        registry = None
+        if has_sidecar:
+            try:
+                registry = read_record(directory, directory_resolved=dir_resolved)
+            except ArchiveError:
+                if title_match:
+                    matches.append(
+                        {
+                            "path": str(directory),
+                            "confidence": "invalid",
+                            "pdf_count": sum(1 for f in filenames if f.lower().endswith(".pdf")),
+                            "note_count": sum(1 for f in filenames if f.endswith(".md")),
+                        }
+                    )
+                continue
         verified = bool(
             registry and (digest in registry["sources"] or same_work(registry["work"], work))
         )
-        if registry and normalized_title(registry.get("title", "")) == normalized_title(
-            work["title"]
-        ):
+        if registry and normalized_title(registry.get("title", "")) == work_title_norm:
             title_match = True
         pdfs = [
-            p
-            for p in directory.iterdir()
-            if p.suffix.lower() == ".pdf" and p.is_file() and not p.is_symlink()
+            directory / f
+            for f in sorted(filenames)
+            if f.lower().endswith(".pdf")
+            and (directory / f).is_file()
+            and not (directory / f).is_symlink()
         ]
         if not registry and not verified:
             for path in pdfs:
-                if digest and sha256(path) == digest:
+                resolved_pdf = dir_resolved / path.name
+                if digest and _cached_sha256(path, resolved_pdf, pdf_digests) == digest:
                     verified = True
                     break
                 try:
-                    if same_work(pdf_identity(path), work):
+                    if same_work(_cached_pdf_identity(path, resolved_pdf, pdf_identities), work):
                         verified = True
                         break
                 except ArchiveError:
@@ -423,7 +493,7 @@ def directory_candidates(vault: Path, record: dict, digest: str = "", name: str 
                     "path": str(directory),
                     "confidence": "verified" if verified else "candidate",
                     "pdf_count": len(pdfs),
-                    "note_count": len(list(directory.glob("*.md"))),
+                    "note_count": sum(1 for f in filenames if f.endswith(".md")),
                 }
             )
     verified = [candidate for candidate in matches if candidate["confidence"] == "verified"]
@@ -448,8 +518,19 @@ def select_directory(candidates: list[dict], selected: str = "") -> Path | None:
     return Path(candidates[0]["path"]) if candidates else None
 
 
-def admit_directory(directory: Path, record: dict, digest: str) -> dict:
-    registry = read_record(directory)
+def admit_directory(
+    directory: Path,
+    record: dict,
+    digest: str,
+    *,
+    observed_identity: dict | None = None,
+    pdf_digests: dict[Path, str] | None = None,
+    pdf_identities: dict[Path, dict] | None = None,
+) -> dict:
+    dir_resolved = directory.resolve()
+    digests = pdf_digests if pdf_digests is not None else {}
+    identities = pdf_identities if pdf_identities is not None else {}
+    registry = read_record(directory, directory_resolved=dir_resolved)
     work = work_identity(record)
     if registry:
         if digest not in registry["sources"] and not same_work(registry["work"], work):
@@ -470,18 +551,33 @@ def admit_directory(directory: Path, record: dict, digest: str) -> dict:
                 raise ArchiveError("unidentified_same_name_directory", [directory])
     for source_hash, source in registry["sources"].items():
         if source.get("pdf_path"):
-            path = safe_path(directory, source["pdf_path"])
-            if not path.is_file() or sha256(path) != source_hash:
+            path = safe_path(directory, source["pdf_path"], root_resolved=dir_resolved)
+            if not path.is_file() or _cached_sha256(path, path.resolve(), digests) != source_hash:
                 raise ArchiveError("archived_pdf_changed", [path])
     for path in sorted(directory.iterdir()):
         if path.suffix.lower() != ".pdf":
             continue
-        safe_path(directory, path.name)
-        actual = sha256(path)
+        safe_path(directory, path.name, root_resolved=dir_resolved)
+        resolved_pdf = dir_resolved / path.name
+        actual = _cached_sha256(path, resolved_pdf, digests)
+        observed = identities.get(resolved_pdf)
+        if observed is None and actual == digest and observed_identity is not None:
+            observed = observed_identity
+            identities[resolved_pdf] = observed
         if actual != digest and actual not in registry["sources"]:
-            observed = verify_pdf(path, record)
+            observed = verify_pdf(path, record, observed_identity=observed)
+            identities[resolved_pdf] = observed
             record_work_evidence(registry["work"], actual, observed)
-        details = source_details(record if actual == digest else {}, path)
+        if observed is None:
+            try:
+                observed = _cached_pdf_identity(path, resolved_pdf, identities)
+            except ArchiveError:
+                observed = None
+        details = source_details(
+            record if actual == digest else {},
+            None,
+            observed_identity=observed,
+        )
         details["pdf_path"] = path.name
         register_source(registry, actual, details)
     return registry
@@ -493,18 +589,28 @@ def find_source(
     reference: str = "",
     selected_directory: str = "",
     selected_hash: str = "",
+    *,
+    pdf_digests: dict[Path, str] | None = None,
+    pdf_identities: dict[Path, dict] | None = None,
 ) -> dict | None:
-    candidates = directory_candidates(vault, record)
+    digests = pdf_digests if pdf_digests is not None else {}
+    identities = pdf_identities if pdf_identities is not None else {}
+    candidates = directory_candidates(
+        vault, record, pdf_digests=digests, pdf_identities=identities
+    )
     directory = select_directory(candidates, selected_directory)
     if directory is None:
         return None
-    registry = admit_directory(directory, record, "")
+    registry = admit_directory(
+        directory, record, "", pdf_digests=digests, pdf_identities=identities
+    )
+    dir_resolved = directory.resolve()
     sources = []
     for digest, source in registry["sources"].items():
         if not source.get("pdf_path"):
             continue
-        path = safe_path(directory, source["pdf_path"])
-        if not path.is_file() or sha256(path) != digest:
+        path = safe_path(directory, source["pdf_path"], root_resolved=dir_resolved)
+        if not path.is_file() or _cached_sha256(path, path.resolve(), digests) != digest:
             raise ArchiveError("archived_pdf_changed", [path])
         sources.append(
             {

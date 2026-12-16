@@ -323,3 +323,67 @@ def test_save_gate_failure_counts_what_it_leaves_out() -> None:
     assert "planning_issue_20" not in message
     assert "10 more" in message
     assert "note.lint.json" in message
+
+
+def test_formal_save_reads_plan_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import write_obsidian_note
+
+    paths = save_inputs(tmp_path)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("DEEPPAPERNOTE_DISABLE_SHELL_CONFIG", "1")
+    plan_resolved = paths["plan"].resolve()
+
+    reads = 0
+    real_open = Path.open
+
+    def spy_open(self: Path, *args, **kwargs):
+        nonlocal reads
+        if self.expanduser().resolve() == plan_resolved:
+            reads += 1
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    output = tmp_path / "save.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "write_obsidian_note.py",
+            "--title",
+            "Formal Save Gate",
+            "--language",
+            "en",
+            "--save-mode",
+            "obsidian",
+            "--vault",
+            str(vault),
+            "--domain",
+            DOMAIN,
+            "--new-domain-reason",
+            "Test fixture domain.",
+            "--lint-json",
+            str(paths["lint"]),
+            "--figure-decisions",
+            str(paths["decisions"]),
+            "--source-manifest",
+            str(paths["source"]),
+            "--content-file",
+            str(paths["note"]),
+            "--plan-file",
+            str(paths["plan"]),
+            "--grounding-lint-json",
+            str(paths["grounding"]),
+            "--final-quality-review",
+            str(paths["quality"]),
+            "--final-readability-review",
+            str(paths["readability"]),
+            "--output",
+            str(output),
+        ],
+    )
+    write_obsidian_note.main()
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["status"] == "ok"
+    assert reads == 1

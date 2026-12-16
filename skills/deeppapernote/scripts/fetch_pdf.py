@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 from pathlib import Path
 
@@ -100,15 +101,22 @@ def main(argv: list[str] | None = None) -> None:
         )
         if vault:
             try:
+                pdf_identities: dict[Path, dict] = {}
                 archived_source = find_source(
                     Path(vault).expanduser().resolve(),
                     record,
                     args.reference or record.get("source_url", ""),
                     args.target_directory,
                     args.source_sha256,
+                    pdf_identities=pdf_identities,
                 )
                 if archived_source:
-                    verify_pdf(Path(archived_source["pdf_path"]), record)
+                    archived_pdf_path = Path(archived_source["pdf_path"])
+                    verify_pdf(
+                        archived_pdf_path,
+                        record,
+                        observed_identity=pdf_identities.get(archived_pdf_path.resolve()),
+                    )
                     source_candidates = [("local_pdf", archived_source["pdf_path"])]
                     source_manifestation = {
                         **source_manifestation,
@@ -202,6 +210,12 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 continue
             pdf_path = pdf_path.resolve()
+            archived_digest = (
+                archived_source.get("source_sha256", "")
+                if archived_source
+                and Path(archived_source["pdf_path"]).expanduser().resolve() == pdf_path
+                else ""
+            )
             payload = {
                 "status": "ok",
                 "script": "fetch_pdf.py",
@@ -211,7 +225,7 @@ def main(argv: list[str] | None = None) -> None:
                 "pdf_source": "local_pdf",
                 "source_url": record.get("source_url", "") or str(pdf_path),
                 "pdf_url": "",
-                "source_sha256": file_sha256(pdf_path),
+                "source_sha256": archived_digest or file_sha256(pdf_path),
             }
             if archived_source:
                 payload["archive_source"] = archived_source
@@ -284,7 +298,7 @@ def main(argv: list[str] | None = None) -> None:
         "source_url": record.get("source_url", ""),
         "pdf_url": source_value,
         "file_size": target_path.stat().st_size,
-        "source_sha256": file_sha256(target_path),
+        "source_sha256": hashlib.sha256(pdf_bytes).hexdigest(),
     }
     if args.target_directory:
         payload["archive_source"] = {"target_directory": args.target_directory}

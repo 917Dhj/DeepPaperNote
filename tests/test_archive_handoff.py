@@ -402,3 +402,281 @@ def test_figure_planner_keeps_source_specific_asset_directory(tmp_path):
         payload["decisions"][0]["relative_markdown_embed"]
         == f"![Figure 1]({asset_subdir}/figure_1.png)"
     )
+
+
+def test_directory_candidates_prunes_dot_dirs_and_paper_images_while_finding_unarchived_pdfs(
+    tmp_path, monkeypatch
+):
+    import paper_archive
+
+    vault = tmp_path / "vault"
+    # Decoys inside hidden dot-directories that must be pruned without opening PDFs.
+    decoy_hidden_1 = vault / ".obsidian/plugins/Archive_Handoff_Paper/decoy.pdf"
+    decoy_hidden_2 = vault / ".git/Archive_Handoff_Paper/decoy.pdf"
+    decoy_hidden_3 = vault / ".trash/Archive_Handoff_Paper/decoy.pdf"
+    for decoy in (decoy_hidden_1, decoy_hidden_2, decoy_hidden_3):
+        pdf(decoy)
+
+    # Decoy inside a paper directory's images/ subdirectory must also be pruned.
+    unrelated = vault / "Existing/Unrelated_Paper"
+    unrelated.mkdir(parents=True)
+    paper_archive.write_record(
+        unrelated,
+        paper_archive.new_record(
+            "Unrelated Paper",
+            "Unrelated_Paper",
+            {"title": "Unrelated Paper", "arxiv_id": "2601.99999"},
+        ),
+    )
+    decoy_images = unrelated / "images/nested/Archive_Handoff_Paper/decoy.pdf"
+    pdf(decoy_images)
+
+    # Real unarchived PDFs in non-hidden, non-paper folders (including top-level images/).
+    real_inbox = vault / "Inbox/Sub/Dropped_Paper/original.pdf"
+    pdf(real_inbox)
+
+    opened: list[Path] = []
+    real_pdf_identity = paper_archive.pdf_identity
+
+    def spy_pdf_identity(path: Path) -> dict:
+        opened.append(path.resolve())
+        return real_pdf_identity(path)
+
+    monkeypatch.setattr(paper_archive, "pdf_identity", spy_pdf_identity)
+
+    record = {"title": "Archive Handoff Paper", "paper_id": "arxiv:2601.12345"}
+    candidates = paper_archive.directory_candidates(vault, record)
+    assert [Path(c["path"]) for c in candidates] == [real_inbox.parent]
+    assert candidates[0]["confidence"] == "verified"
+    assert opened == [real_inbox.resolve()]
+
+    # A non-paper top-level images/ folder still allows unarchived PDF discovery.
+    real_inbox.unlink()
+    non_paper_images_pdf = vault / "images/Unarchived_Drop/paper.pdf"
+    pdf(non_paper_images_pdf)
+    opened.clear()
+    candidates = paper_archive.directory_candidates(vault, record)
+    assert [Path(c["path"]) for c in candidates] == [non_paper_images_pdf.parent]
+    assert opened == [non_paper_images_pdf.resolve()]
+
+
+def test_directory_candidates_and_safe_path_enforce_symlink_containment(tmp_path):
+    import pytest
+    import paper_archive
+
+    if os.name == "nt":
+        pytest.skip("Creating symlinks requires extra privileges on Windows")
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    outside = tmp_path / "outside"
+    outside_pdf = outside / "original.pdf"
+    pdf(outside_pdf)
+
+    # 1. Symlinked directory pointing outside the vault must be ignored.
+    (vault / "Existing").mkdir()
+    (vault / "Existing/Linked_Paper").symlink_to(outside, target_is_directory=True)
+
+    # 2. Symlinked PDF inside a real directory must be ignored.
+    real_dir = vault / "Existing/Real_Dir"
+    real_dir.mkdir()
+    (real_dir / "linked.pdf").symlink_to(outside_pdf)
+
+    record = {"title": "Archive Handoff Paper", "paper_id": "arxiv:2601.12345"}
+    assert paper_archive.directory_candidates(vault, record) == []
+
+    # 3. Symlinked sidecar must be rejected by safe_path (with hoisted root_resolved) and
+    #    flagged as invalid when the directory matches by title.
+    outside_sidecar = outside / ".deeppapernote.json"
+    outside_sidecar.write_text("{}", encoding="utf-8")
+    titled_dir = vault / "Existing/Archive_Handoff_Paper"
+    titled_dir.mkdir()
+    (titled_dir / ".deeppapernote.json").symlink_to(outside_sidecar)
+    with pytest.raises(paper_archive.ArchiveError) as exc_info:
+        paper_archive.safe_path(
+            titled_dir, ".deeppapernote.json", root_resolved=titled_dir.resolve()
+        )
+    assert exc_info.value.code == "unsafe_archive_path"
+    candidates = paper_archive.directory_candidates(
+        vault, record, name="Archive_Handoff_Paper"
+    )
+    assert len(candidates) == 1
+    assert candidates[0]["confidence"] == "invalid"
+
+    # 4. Intermediate symlink parent escaping root must fail safe_path even with root_resolved.
+    escape_root = tmp_path / "escape_root"
+    escape_root.mkdir()
+    (escape_root / "sub").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(paper_archive.ArchiveError) as exc_info:
+        paper_archive.safe_path(
+            escape_root, "sub/original.pdf", root_resolved=escape_root.resolve()
+        )
+    assert exc_info.value.code == "unsafe_archive_path"
+
+
+def test_single_lock_obsidian_save_scans_once_dedupes_pdf_and_preserves_conflicts(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+    import pytest
+    import paper_archive
+    import write_obsidian_note
+
+    monkeypatch.setenv("DEEPPAPERNOTE_DISABLE_SHELL_CONFIG", "1")
+    vault = tmp_path / "vault"
+    folder = vault / "Existing/Archive_Handoff_Paper"
+    source = folder / "original.pdf"
+    digest = pdf(source)
+    source_resolved = source.resolve()
+
+    manifest = tmp_path / "source.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "title": "Archive Handoff Paper",
+                "paper_id": "arxiv:2601.12345",
+                "source_sha256": digest,
+                "pdf": {"path": str(source)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    content = tagged("# Archive Handoff Paper\n\nA verified reading.\n", "Existing")
+    lint = tmp_path / "lint.json"
+    lint.write_text(
+        json.dumps(
+            {
+                "output_language": "en",
+                "note_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                "passes_basic_structure": True,
+                "passes_style_gate": True,
+                "passes_math_gate": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    decisions = tmp_path / "decisions.json"
+    decisions.write_text(json.dumps({"output_language": "en", "decisions": []}), encoding="utf-8")
+    save_args = formal_save_args(
+        tmp_path,
+        content,
+        "en",
+        lint_path=lint,
+        decisions_path=decisions,
+        source_manifest_path=manifest,
+        domain="Existing",
+    )
+
+    counts = {
+        "lock_acquires": 0,
+        "lock_depth": 0,
+        "dir_scans": 0,
+        "dir_scans_under_lock": 0,
+        "pdf_hashes": 0,
+        "pdf_opens": 0,
+    }
+    real_lock = write_obsidian_note.archive_lock
+    real_candidates = write_obsidian_note.directory_candidates
+    real_file_sha256 = write_obsidian_note.file_sha256
+    real_archive_sha256 = paper_archive.sha256
+    real_pdf_identity = paper_archive.pdf_identity
+
+    @contextmanager
+    def spy_lock(v: Path):
+        counts["lock_acquires"] += 1
+        counts["lock_depth"] += 1
+        try:
+            with real_lock(v):
+                yield
+        finally:
+            counts["lock_depth"] -= 1
+
+    def spy_candidates(*args, **kwargs):
+        counts["dir_scans"] += 1
+        if counts["lock_depth"] > 0:
+            counts["dir_scans_under_lock"] += 1
+        return real_candidates(*args, **kwargs)
+
+    def spy_file_sha256(path):
+        if Path(path).expanduser().resolve() == source_resolved:
+            counts["pdf_hashes"] += 1
+        return real_file_sha256(path)
+
+    def spy_archive_sha256(path: Path):
+        if path.resolve() == source_resolved:
+            counts["pdf_hashes"] += 1
+        return real_archive_sha256(path)
+
+    def spy_pdf_identity(path: Path):
+        if path.resolve() == source_resolved:
+            counts["pdf_opens"] += 1
+        return real_pdf_identity(path)
+
+    monkeypatch.setattr(write_obsidian_note, "archive_lock", spy_lock)
+    monkeypatch.setattr(write_obsidian_note, "directory_candidates", spy_candidates)
+    monkeypatch.setattr(write_obsidian_note, "file_sha256", spy_file_sha256)
+    monkeypatch.setattr(paper_archive, "sha256", spy_archive_sha256)
+    monkeypatch.setattr(paper_archive, "pdf_identity", spy_pdf_identity)
+    monkeypatch.setattr(write_obsidian_note, "pdf_identity", spy_pdf_identity)
+
+    output_1 = tmp_path / "out1.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "write_obsidian_note.py",
+            "--vault",
+            str(vault),
+            "--title",
+            "Archive Handoff Paper",
+            "--language",
+            "en",
+            "--source-manifest",
+            str(manifest),
+            "--output",
+            str(output_1),
+            *save_args,
+        ],
+    )
+    write_obsidian_note.main()
+    payload = json.loads(output_1.read_text(encoding="utf-8"))
+    assert payload["status"] == "ok"
+    assert counts["lock_acquires"] == 1
+    assert counts["dir_scans"] == 1
+    assert counts["dir_scans_under_lock"] == 1
+    assert counts["pdf_hashes"] == 1
+    assert counts["pdf_opens"] == 1
+
+    # Second save without overwrite must still block with exit code 2 inside a single lock.
+    for key in counts:
+        counts[key] = 0
+    output_2 = tmp_path / "out2.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "write_obsidian_note.py",
+            "--vault",
+            str(vault),
+            "--title",
+            "Archive Handoff Paper",
+            "--language",
+            "en",
+            "--source-manifest",
+            str(manifest),
+            "--output",
+            str(output_2),
+            *save_args,
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        write_obsidian_note.main()
+    assert exc_info.value.code == 2
+    conflict = json.loads(output_2.read_text(encoding="utf-8"))
+    assert conflict["conflict_code"] == "same_language_note_exists"
+    assert counts["lock_acquires"] == 1
+    assert counts["dir_scans"] == 1
+    assert counts["dir_scans_under_lock"] == 1
+    assert counts["pdf_hashes"] == 1
+    assert counts["pdf_opens"] == 1

@@ -322,3 +322,107 @@ def test_fetch_pdf_skips_a_missing_bound_local_file_and_tries_the_next_source(
             "status": "missing_file",
         }
     ]
+
+
+@pytest.mark.parametrize("with_sidecar", [False, True])
+def test_fetch_pdf_archived_source_deduplicates_sha256_and_pdf_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_sidecar: bool,
+) -> None:
+    import hashlib
+    import fitz
+    import paper_archive
+
+    vault = tmp_path / "vault"
+    folder = vault / "Existing/Dedup_Archive_Paper"
+    folder.mkdir(parents=True)
+    archived_pdf = folder / "v1.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text(
+            (72, 72),
+            "Dedup Archive Paper\nAlice Example\narXiv:2601.54321v1\nAbstract\nTest.",
+        )
+        doc.save(archived_pdf)
+    expected_sha256 = hashlib.sha256(archived_pdf.read_bytes()).hexdigest()
+
+    if with_sidecar:
+        record = paper_archive.new_record(
+            "Dedup Archive Paper",
+            "Dedup_Archive_Paper",
+            {"title": "Dedup Archive Paper", "arxiv_id": "2601.54321"},
+        )
+        paper_archive.register_source(
+            record,
+            expected_sha256,
+            {"pdf_path": "v1.pdf", "arxiv_id": "2601.54321v1"},
+        )
+        paper_archive.write_record(folder, record)
+
+    identity_path = tmp_path / "identity.json"
+    identity_path.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "artifact_type": "canonical_identity",
+                "schema_version": 2,
+                "identity_verdict": "accepted",
+                "paper_id": "arxiv:2601.54321",
+                "work_level_identity": {
+                    "title": "Dedup Archive Paper",
+                    "arxiv_id": "2601.54321",
+                },
+                "source_manifestation": {"source_kind": "arxiv", "arxiv_id": "2601.54321v1"},
+                "bound_sources": [
+                    {"kind": "pdf_url", "value": "https://arxiv.org/pdf/2601.54321v1.pdf"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counts = {"sha256": 0, "pdf_identity": 0}
+    target_resolved = archived_pdf.resolve()
+    real_archive_sha256 = paper_archive.sha256
+    real_fetch_sha256 = fetch_pdf.file_sha256
+    real_pdf_identity = paper_archive.pdf_identity
+
+    def spy_archive_sha256(path: Path) -> str:
+        if path.resolve() == target_resolved:
+            counts["sha256"] += 1
+        return real_archive_sha256(path)
+
+    def spy_fetch_sha256(path: str | Path) -> str:
+        if Path(path).expanduser().resolve() == target_resolved:
+            counts["sha256"] += 1
+        return real_fetch_sha256(path)
+
+    def spy_pdf_identity(path: Path) -> dict:
+        if path.resolve() == target_resolved:
+            counts["pdf_identity"] += 1
+        return real_pdf_identity(path)
+
+    monkeypatch.setattr(paper_archive, "sha256", spy_archive_sha256)
+    monkeypatch.setattr(fetch_pdf, "file_sha256", spy_fetch_sha256)
+    monkeypatch.setattr(paper_archive, "pdf_identity", spy_pdf_identity)
+
+    output = tmp_path / "fetch.json"
+    fetch_pdf.main(
+        [
+            "--input",
+            "{}",
+            "--identity",
+            str(identity_path),
+            "--vault",
+            str(vault),
+            "--output",
+            str(output),
+        ]
+    )
+
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["pdf_source"] == "obsidian_archive"
+    assert payload["source_sha256"] == expected_sha256
+    assert counts["sha256"] == 1
+    assert counts["pdf_identity"] == 1
