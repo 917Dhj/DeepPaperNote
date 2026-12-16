@@ -87,7 +87,7 @@ def first_page_title_from_layout(page: Any) -> str:
     """Return the first page's title: its largest plausible line plus the adjacent lines set
     in the same type, so a journal name or volume line printed above it is passed over."""
     try:
-        blocks = page.get_text("dict").get("blocks", [])
+        blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE).get("blocks", [])
     except Exception:
         return ""
     lines = []

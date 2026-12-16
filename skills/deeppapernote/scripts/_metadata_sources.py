@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -79,11 +80,19 @@ def http_get_bytes(url: str, *, timeout: int = 60, headers: dict[str, str] | Non
         return response.read()
 
 
+@lru_cache(maxsize=1)
+def _cached_ssl_context(cafile: str) -> ssl.SSLContext | None:
+    try:
+        return ssl.create_default_context(cafile=cafile)
+    except Exception:
+        return None
+
+
 def https_ssl_context(url: str) -> ssl.SSLContext | None:
     if not str(url).lower().startswith("https://") or certifi is None:
         return None
     try:
-        return ssl.create_default_context(cafile=certifi.where())
+        return _cached_ssl_context(certifi.where())
     except Exception:
         return None
 

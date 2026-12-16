@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -24,6 +25,21 @@ def import_available(module_name: str) -> bool:
     return importlib.util.find_spec(module_name) is not None
 
 
+OBSIDIAN_SCAN_MAX_DEPTH = 3
+OBSIDIAN_SCAN_PRUNE_DIRS = frozenset(
+    {
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "build",
+        "dist",
+        "Library",
+        ".git",
+    }
+)
+
+
 def find_obsidian_candidates() -> list[str]:
     roots = [
         Path.home() / "Documents",
@@ -34,22 +50,29 @@ def find_obsidian_candidates() -> list[str]:
     for root in roots:
         if not root.exists():
             continue
+        root_depth = len(root.parts)
         try:
-            for path in root.rglob("*"):
-                if not path.is_dir():
-                    continue
-                if path == root:
-                    continue
-                name = path.name.lower()
-                if "obsidian" not in name and "vault" not in name:
-                    continue
-                resolved = str(path.resolve())
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                results.append(resolved)
-                if len(results) >= 8:
-                    return results
+            for dirpath, dirnames, _ in os.walk(root):
+                current = Path(dirpath)
+                depth = len(current.parts) - root_depth
+                has_obsidian_dir = ".obsidian" in dirnames
+                if current != root:
+                    name = current.name.lower()
+                    if has_obsidian_dir or "obsidian" in name or "vault" in name:
+                        resolved = str(current.resolve())
+                        if resolved not in seen:
+                            seen.add(resolved)
+                            results.append(resolved)
+                            if len(results) >= 8:
+                                return results
+                if depth >= OBSIDIAN_SCAN_MAX_DEPTH or (has_obsidian_dir and current != root):
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = sorted(
+                        name
+                        for name in dirnames
+                        if not name.startswith(".") and name not in OBSIDIAN_SCAN_PRUNE_DIRS
+                    )
         except Exception:
             continue
     return results

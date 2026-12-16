@@ -97,3 +97,57 @@ def test_environment_keeps_full_report_when_zotero_is_not_ready(
     assert payload["zotero"]["local_api_available"] is False
     assert payload["zotero"]["local_api_status"] == status
     assert payload["zotero"]["local_api"]["error"]["code"] == error_code
+
+
+def test_find_obsidian_candidates_finds_named_and_dot_obsidian_vaults_and_prunes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    docs = tmp_path / "Documents"
+    desktop = tmp_path / "Desktop"
+
+    named_vault = docs / "MyVault"
+    named_vault.mkdir(parents=True)
+    dot_obsidian_vault = docs / "ResearchNotes"
+    (dot_obsidian_vault / ".obsidian").mkdir(parents=True)
+    depth3_vault = docs / "a" / "b" / "ObsidianNotes"
+    depth3_vault.mkdir(parents=True)
+    too_deep_vault = docs / "a" / "b" / "c" / "DeepVault"
+    too_deep_vault.mkdir(parents=True)
+
+    (docs / ".hidden" / "HiddenVault").mkdir(parents=True)
+    (docs / ".git" / "GitVault").mkdir(parents=True)
+    (docs / "node_modules" / "ModuleVault").mkdir(parents=True)
+    (docs / ".venv" / "VenvVault").mkdir(parents=True)
+    (docs / "venv" / "Venv2Vault").mkdir(parents=True)
+    (docs / "build" / "BuildVault").mkdir(parents=True)
+    (docs / "dist" / "DistVault").mkdir(parents=True)
+    (docs / "__pycache__" / "CacheVault").mkdir(parents=True)
+    (docs / "Library" / "LibVault").mkdir(parents=True)
+
+    desktop_vault = desktop / "DesktopObsidian"
+    desktop_vault.mkdir(parents=True)
+
+    candidates = check_environment.find_obsidian_candidates()
+
+    assert candidates == [
+        str(named_vault.resolve()),
+        str(dot_obsidian_vault.resolve()),
+        str(depth3_vault.resolve()),
+        str(desktop_vault.resolve()),
+    ]
+
+
+def test_find_obsidian_candidates_caps_results_at_eight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    docs = tmp_path / "Documents"
+    for index in range(10):
+        (docs / f"Vault_{index:02d}").mkdir(parents=True)
+
+    candidates = check_environment.find_obsidian_candidates()
+
+    assert len(candidates) == 8

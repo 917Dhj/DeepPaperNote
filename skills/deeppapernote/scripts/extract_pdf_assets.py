@@ -13,8 +13,10 @@ counted, never written to disk.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
 import re
+import sys
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -44,6 +46,24 @@ def load_pytesseract():
     except ImportError:
         return None
     return pytesseract
+
+
+_DEFAULT_LOAD_PYTESSERACT = load_pytesseract
+
+
+def _pytesseract_available() -> bool:
+    if load_pytesseract is not _DEFAULT_LOAD_PYTESSERACT:
+        return load_pytesseract() is not None
+    if load_pytesseract.cache_info().currsize:
+        return load_pytesseract() is not None
+    if "pytesseract" in sys.modules:
+        return sys.modules["pytesseract"] is not None
+    spec = importlib.util.find_spec("pytesseract")
+    if spec is None:
+        return False
+    if spec.submodule_search_locations is None:
+        return load_pytesseract() is not None
+    return True
 
 FIGURE_RENDER_DPI = 96
 PAGE_PREVIEW_DPI = 96
@@ -239,7 +259,17 @@ def ocr_page(page, dpi: int) -> str:
     scale = dpi / 72.0
     matrix = fitz.Matrix(scale, scale)
     pix = page.get_pixmap(matrix=matrix, alpha=False)
-    image = Image.open(io.BytesIO(pix.tobytes("png")))
+    mode = {
+        (1, False): "L",
+        (2, True): "LA",
+        (3, False): "RGB",
+        (4, True): "RGBA",
+        (4, False): "CMYK",
+    }.get((pix.n, bool(pix.alpha)))
+    if mode is not None and pix.stride == pix.width * pix.n:
+        image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+    else:
+        image = Image.open(io.BytesIO(pix.tobytes("png")))
     return normalize_whitespace(pytesseract.image_to_string(image))
 
 
@@ -1741,7 +1771,7 @@ def main() -> None:
         "page_assets": page_records,
         "figure_assets": figure_assets,
         "asset_coverage": asset_coverage,
-        "ocr_available": bool(load_pytesseract() and Image),
+        "ocr_available": bool(_pytesseract_available() and Image),
     }
     emit(payload, args.output)
 

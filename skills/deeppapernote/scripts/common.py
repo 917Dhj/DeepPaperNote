@@ -25,13 +25,18 @@ SHELL_CONFIG_FILES = [
     Path.home() / ".bashrc",
 ]
 
-try:
-    import pymupdf as fitz  # type: ignore
-except ImportError:  # pragma: no cover
-    try:
-        import fitz  # type: ignore
-    except ImportError:
-        fitz = None
+def __getattr__(name: str) -> Any:
+    if name == "fitz":
+        try:
+            import pymupdf as _fitz  # type: ignore
+        except ImportError:  # pragma: no cover
+            try:
+                import fitz as _fitz  # type: ignore
+            except ImportError:
+                _fitz = None
+        globals()["fitz"] = _fitz
+        return _fitz
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def base_parser(description: str) -> argparse.ArgumentParser:
@@ -109,7 +114,7 @@ def require_ok_input_artifact(record: dict[str, Any], consumer: str) -> dict[str
 
 
 def normalize_whitespace(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "")).strip()
+    return " ".join((text or "").split())
 
 
 def strip_tags(text: str) -> str:
