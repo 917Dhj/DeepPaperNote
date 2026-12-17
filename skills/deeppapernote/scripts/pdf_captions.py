@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
+from typing import Any
 
 from _pdf_text import (
     caption_label_key,
@@ -51,6 +53,9 @@ WRAPPED_REFERENCE_LEAD_RE = re.compile(
 )
 MIN_CAPTION_COLUMN_CHARS = 20
 _NUMERIC_TOKEN_RE = re.compile(r"^[+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
+CAPTION_ANCHORS_SCHEMA_VERSION = 1
+_PAGE_KEY_RE = re.compile(r"^\d+$")
+_VALID_CAPTION_KINDS = {"figure", "table"}
 
 
 def looks_like_data_row(text: str) -> bool:
@@ -162,7 +167,12 @@ def spans_text(spans: list[dict]) -> str:
     spans = [
         span
         for index, span in enumerate(spans)
-        if not is_acronym_footnote_mark(span, "".join(str(s.get("text", "")) for s in spans[:index]))
+        if not (
+            int(span.get("flags", 0)) & SUPERSCRIPT_FLAG
+            and is_acronym_footnote_mark(
+                span, "".join(str(s.get("text", "")) for s in spans[:index])
+            )
+        )
     ]
     texts = [str(span.get("text", "")) for span in spans]
     end = len(spans)
@@ -399,3 +409,115 @@ def caption_item(anchor: dict) -> dict[str, str]:
         "id": normalize_caption_label(anchor["label"]),
         "caption": text[match.end():].lstrip(CAPTION_SEPARATORS + ",、 ") if match else "",
     }
+
+
+def serialize_caption_blocks(blocks: dict[int, list[dict]]) -> dict[str, Any]:
+    """Serialize full-document caption anchors into a compact JSON-safe payload."""
+    by_page: dict[str, list[dict[str, Any]]] = {}
+    for page_number in sorted(blocks):
+        anchors = blocks[page_number]
+        if not anchors:
+            continue
+        by_page[str(int(page_number))] = [
+            {
+                "label": str(anchor["label"]),
+                "kind": str(anchor["kind"]),
+                "bbox": [float(coord) for coord in anchor["bbox"]],
+                "label_bbox": [
+                    float(coord) for coord in anchor.get("label_bbox", anchor["bbox"])
+                ],
+                "line_text": str(anchor["line_text"]),
+                "strength": int(anchor["strength"]),
+            }
+            for anchor in anchors
+        ]
+    return {
+        "schema_version": CAPTION_ANCHORS_SCHEMA_VERSION,
+        "by_page": by_page,
+    }
+
+
+def _parse_bbox4(value: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    coords: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        try:
+            coord = float(item)
+        except OverflowError:
+            return None
+        if not math.isfinite(coord):
+            return None
+        coords.append(coord)
+    return (coords[0], coords[1], coords[2], coords[3])
+
+
+def deserialize_caption_blocks(
+    payload: Any,
+    *,
+    total_pages: int,
+) -> dict[int, list[dict]] | None:
+    """Validate and reconstruct per-page caption anchors with 4-float tuple bboxes."""
+    if isinstance(total_pages, bool) or not isinstance(total_pages, int) or total_pages < 0:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    schema_version = payload.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != CAPTION_ANCHORS_SCHEMA_VERSION:
+        return None
+    by_page = payload.get("by_page")
+    if not isinstance(by_page, dict):
+        return None
+
+    pages: dict[int, list[dict]] = {page: [] for page in range(1, total_pages + 1)}
+    seen_pages: set[int] = set()
+    for raw_page_key, raw_anchors in by_page.items():
+        if isinstance(raw_page_key, bool):
+            return None
+        if isinstance(raw_page_key, int):
+            page_number = raw_page_key
+        elif isinstance(raw_page_key, str) and _PAGE_KEY_RE.fullmatch(raw_page_key):
+            page_number = int(raw_page_key)
+        else:
+            return None
+        if not 1 <= page_number <= total_pages or page_number in seen_pages:
+            return None
+        seen_pages.add(page_number)
+        if not isinstance(raw_anchors, list):
+            return None
+        anchors: list[dict] = []
+        for entry in raw_anchors:
+            if not isinstance(entry, dict):
+                return None
+            label = entry.get("label")
+            kind = entry.get("kind")
+            line_text = entry.get("line_text")
+            strength = entry.get("strength")
+            bbox = _parse_bbox4(entry.get("bbox"))
+            label_bbox = _parse_bbox4(entry.get("label_bbox"))
+            if (
+                not isinstance(label, str)
+                or not label.strip()
+                or not isinstance(kind, str)
+                or kind not in _VALID_CAPTION_KINDS
+                or not isinstance(line_text, str)
+                or isinstance(strength, bool)
+                or not isinstance(strength, int)
+                or bbox is None
+                or label_bbox is None
+            ):
+                return None
+            anchors.append(
+                {
+                    "label": label,
+                    "kind": kind,
+                    "bbox": bbox,
+                    "label_bbox": label_bbox,
+                    "line_text": line_text,
+                    "strength": strength,
+                }
+            )
+        pages[page_number] = anchors
+    return pages

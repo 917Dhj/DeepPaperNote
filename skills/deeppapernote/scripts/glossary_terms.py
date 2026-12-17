@@ -12,6 +12,7 @@ vault this run saves to, and its terms directory exists.
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -24,6 +25,16 @@ from common import normalize_whitespace
 MAX_TERMS = 40
 H1_RE = re.compile(r"(?m)^#[ \t]+(.+?)[ \t]*$")
 WIKILINK_RE = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
+_FM_END_RE = re.compile(r"^---[ \t]*$", flags=re.MULTILINE)
+# Map Turkish dotted/dotless I to ASCII 'i' so casefold() matches Python's
+# re.IGNORECASE equivalence classes with zero false negatives across Unicode.
+_IGNORECASE_TRANSLATION = str.maketrans({"\u0130": "i", "\u0131": "i"})
+
+
+def _prefilter_fold(text: str) -> str:
+    if text.isascii():
+        return text.lower()
+    return text.translate(_IGNORECASE_TRANSLATION).casefold()
 
 
 def default_config_path() -> Path:
@@ -72,32 +83,47 @@ def read_term_notes(terms_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     for path in sorted(terms_dir.glob("*.md"), key=lambda item: item.name.casefold()):
         try:
             text = path.read_bytes().decode("utf-8-sig")
-            fields = parse_frontmatter(text) or {}
+            normalized = text.replace("\r\n", "\n")
+            if normalized.startswith("---\n"):
+                end = _FM_END_RE.search(normalized, 4)
+                if end is None:
+                    raise FrontmatterError("frontmatter is not closed")
+                fields = parse_frontmatter(normalized[: end.end()]) or {}
+                body = normalized[end.end() :]
+            else:
+                fields = {}
+                body = normalized
         except (OSError, UnicodeDecodeError, FrontmatterError) as exc:
             warnings.append(f"Skipped unreadable glossary note {path.name}: {exc}")
             continue
-        block = frontmatter_block(text) or ""
-        body = text.split(block, 1)[-1] if block else text
         heading = H1_RE.search(body)
         display = normalize_whitespace(heading.group(1)) if heading else path.stem
         names: list[str] = []
+        seen_folded: set[str] = set()
         for name in [path.stem, *_as_list(fields.get("aliases")), display]:
             name = normalize_whitespace(name)
+            folded = name.casefold()
             # Exact de-duplication: "C＃" and "C#" are both kept as match forms.
-            if name and name.casefold() not in {existing.casefold() for existing in names}:
+            if name and folded not in seen_folded:
+                seen_folded.add(folded)
                 names.append(name)
         notes.append({"term": display, "path": path, "names": names})
 
     owners: dict[str, set[Path]] = {}
+    note_name_keys: list[list[tuple[str, str]]] = []
     for note in notes:
+        pairs: list[tuple[str, str]] = []
         for name in note["names"]:
-            owners.setdefault(_key(name), set()).add(note["path"])
+            k = _key(name)
+            pairs.append((name, k))
+            owners.setdefault(k, set()).add(note["path"])
+        note_name_keys.append(pairs)
     shared = {key for key, paths in owners.items() if len(paths) > 1}
     for key in sorted(shared):
         files = ", ".join(sorted(path.name for path in owners[key]))
         warnings.append(f"Glossary name '{key}' belongs to several notes ({files}); not used.")
-    for note in notes:
-        note["names"] = [name for name in note["names"] if _key(name) not in shared]
+    for note, pairs in zip(notes, note_name_keys):
+        note["names"] = [name for name, k in pairs if k not in shared]
     return [note for note in notes if note["names"]], warnings
 
 
@@ -116,11 +142,16 @@ def _form_pattern(form: str) -> re.Pattern[str]:
 
 def _vault_stem_counts(vault: Path) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for path in vault.rglob("*.md"):
-        relative = path.relative_to(vault)
-        if any(part.startswith(".") for part in relative.parts):
-            continue
-        counts[path.stem.casefold()] = counts.get(path.stem.casefold(), 0) + 1
+    for _, dirnames, filenames in os.walk(os.fspath(vault), followlinks=False):
+        if any(name.endswith(".md") for name in filenames):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "images"]
+        else:
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for filename in filenames:
+            if filename.startswith(".") or not filename.endswith(".md"):
+                continue
+            stem = filename[:-3].casefold()
+            counts[stem] = counts.get(stem, 0) + 1
     return counts
 
 
@@ -171,10 +202,21 @@ def glossary_terms(
         return result
     notes, warnings = read_term_notes(Path(location["terms_dir"]))
     result["warnings"] = warnings
+    if not body_text:
+        return result
+    body_folded = _prefilter_fold(body_text)
     found = []
     for note in notes:
-        counts = [(name, len(_form_pattern(name).findall(body_text))) for name in note["names"]]
-        matched = [(name, count) for name, count in counts if count]
+        matched: list[tuple[str, int]] = []
+        for name in note["names"]:
+            if name.isascii() and _is_acronym(name):
+                if name not in body_text:
+                    continue
+            elif _prefilter_fold(name) not in body_folded:
+                continue
+            count = len(_form_pattern(name).findall(body_text))
+            if count:
+                matched.append((name, count))
         if matched:
             found.append((note, [name for name, _ in matched], sum(count for _, count in matched)))
     if not found:

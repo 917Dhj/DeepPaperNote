@@ -33,7 +33,7 @@ from common import (
     maybe_load_json_record,
     normalize_whitespace,
 )
-from pdf_captions import caption_item, select_caption_blocks
+from pdf_captions import caption_item, select_caption_blocks, serialize_caption_blocks
 
 # Real papers score above 0.4 on one of these; a broken font encoding scores near 0.
 MIN_READABLE_RATIO = 0.2
@@ -137,18 +137,29 @@ def finalize_section(record: dict[str, Any]) -> dict[str, Any] | None:
     return record
 
 
-def extract_page_texts(pdf_path: Path, max_pages: int | None) -> list[dict[str, Any]]:
-    if fitz is None:
-        raise RuntimeError("PyMuPDF is required for source text extraction.")
-    doc = fitz.open(pdf_path)
-    try:
+def extract_page_texts(
+    pdf_path: Path,
+    max_pages: int | None,
+    *,
+    doc=None,
+) -> list[dict[str, Any]]:
+    if doc is not None:
         page_limit = len(doc) if max_pages is None else min(len(doc), max_pages)
         return [
             {"page": page_index + 1, "text": doc[page_index].get_text("text")}
             for page_index in range(page_limit)
         ]
+    if fitz is None:
+        raise RuntimeError("PyMuPDF is required for source text extraction.")
+    opened = fitz.open(pdf_path)
+    try:
+        page_limit = len(opened) if max_pages is None else min(len(opened), max_pages)
+        return [
+            {"page": page_index + 1, "text": opened[page_index].get_text("text")}
+            for page_index in range(page_limit)
+        ]
     finally:
-        doc.close()
+        opened.close()
 
 
 def extract_raw_sections(page_texts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -218,12 +229,18 @@ def primary_section_for_page(sections: list[dict[str, Any]], page_number: int) -
     return ids[0] if ids else ""
 
 
-def extract_block_captions(pdf_path: Path) -> dict[int, list[dict[str, Any]]]:
-    doc = fitz.open(pdf_path)
-    try:
+def extract_block_captions(
+    pdf_path: Path,
+    *,
+    doc=None,
+) -> dict[int, list[dict[str, Any]]]:
+    if doc is not None:
         return select_caption_blocks(doc)
+    opened = fitz.open(pdf_path)
+    try:
+        return select_caption_blocks(opened)
     finally:
-        doc.close()
+        opened.close()
 
 
 def page_caption_items(
@@ -231,18 +248,28 @@ def page_caption_items(
     kind: str,
     block_captions: dict[int, list[dict[str, Any]]],
 ) -> list[dict[str, str]]:
-    text_items = extract_caption_lines(str(page.get("text", "")), kind)
     if not any(block_captions.values()):
-        return text_items
-    text_captions = {caption_label_key(item["id"]): item["caption"] for item in text_items}
+        return extract_caption_lines(str(page.get("text", "")), kind)
+    page_anchors = [
+        anchor
+        for anchor in block_captions.get(int(page["page"]), [])
+        if anchor["kind"] == kind
+    ]
+    if not page_anchors:
+        return []
+    text_captions: dict[str, str] | None = None
     items = []
-    for anchor in block_captions.get(int(page["page"]), []):
-        if anchor["kind"] == kind:
-            item = caption_item(anchor)
-            item["caption"] = item["caption"] or text_captions.get(
-                caption_label_key(item["id"]), ""
-            )
-            items.append(item)
+    for anchor in page_anchors:
+        item = caption_item(anchor)
+        if not item["caption"]:
+            if text_captions is None:
+                text_items = extract_caption_lines(str(page.get("text", "")), kind)
+                text_captions = {
+                    caption_label_key(text_item["id"]): text_item["caption"]
+                    for text_item in text_items
+                }
+            item["caption"] = text_captions.get(caption_label_key(item["id"]), "")
+        items.append(item)
     return items
 
 
@@ -340,8 +367,29 @@ def build_manifest(
     raw_sections_output: str,
     full_text_output: str,
     max_pages: int | None,
+    doc=None,
 ) -> dict[str, Any]:
-    coverage = pdf_coverage_summary(pdf_path, max_pages=max_pages)
+    owns_doc = False
+    if doc is None and fitz is not None and pdf_path.is_file():
+        doc = fitz.open(pdf_path)
+        owns_doc = True
+    try:
+        coverage = pdf_coverage_summary(
+            pdf_path,
+            max_pages=max_pages,
+            doc=doc,
+            page_texts=page_texts,
+        )
+        block_captions = extract_block_captions(pdf_path, doc=doc)
+        appendix_index = extract_appendix_index(
+            pdf_path,
+            coverage,
+            doc=doc,
+            page_texts=page_texts,
+        )
+    finally:
+        if owns_doc and doc is not None:
+            doc.close()
     total_pages = coverage.get("total_pages")
     extracted_pages = len(page_texts)
     full_text = "\n".join(str(page.get("text", "")) for page in page_texts)
@@ -394,9 +442,10 @@ def build_manifest(
             for section in sections
         ],
         "pages": build_pages(page_texts, sections),
-        "captions": caption_manifest(page_texts, sections, extract_block_captions(pdf_path)),
+        "captions": caption_manifest(page_texts, sections, block_captions),
+        "caption_anchors": serialize_caption_blocks(block_captions),
         "math_index": math_index(sections),
-        "appendix_index": extract_appendix_index(pdf_path, coverage),
+        "appendix_index": appendix_index,
         "language_hint": language_hint_for_text(full_text),
         "text_quality": text_quality(full_text),
         "text_hash_sha256": text_hash(full_text),
@@ -431,22 +480,29 @@ def main() -> None:
             )
         )
 
-    page_texts = extract_page_texts(pdf_path, args.max_pages)
-    sections = extract_raw_sections(page_texts)
-    if raw_sections_output:
-        write_jsonl(sections, raw_sections_output)
-    if args.full_text_output:
-        write_full_text_markdown(sections, args.full_text_output, str(record.get("title", "")))
+    if fitz is None:
+        raise RuntimeError("PyMuPDF is required for source text extraction.")
+    doc = fitz.open(pdf_path)
+    try:
+        page_texts = extract_page_texts(pdf_path, args.max_pages, doc=doc)
+        sections = extract_raw_sections(page_texts)
+        if raw_sections_output:
+            write_jsonl(sections, raw_sections_output)
+        if args.full_text_output:
+            write_full_text_markdown(sections, args.full_text_output, str(record.get("title", "")))
 
-    manifest = build_manifest(
-        record=record,
-        pdf_path=pdf_path,
-        page_texts=page_texts,
-        sections=sections,
-        raw_sections_output=raw_sections_output,
-        full_text_output=args.full_text_output,
-        max_pages=args.max_pages,
-    )
+        manifest = build_manifest(
+            record=record,
+            pdf_path=pdf_path,
+            page_texts=page_texts,
+            sections=sections,
+            raw_sections_output=raw_sections_output,
+            full_text_output=args.full_text_output,
+            max_pages=args.max_pages,
+            doc=doc,
+        )
+    finally:
+        doc.close()
     if manifest["text_quality"]["status"] == "unreadable":
         manifest["status"] = "blocked"
         manifest["blocked_code"] = "unreadable_text"

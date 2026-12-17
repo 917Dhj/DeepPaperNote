@@ -548,3 +548,205 @@ def test_figure_table_decisions_keep_subfigure_labels_apart(tmp_path: Path) -> N
         "![Figure 3a](images/figure_3a.png)",
         "![Figure 3b](images/figure_3b.png)",
     ]
+
+
+def test_300_dpi_pil_vs_mupdf_pixel_exact_parity_and_pil_none_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if fitz is None:
+        pytest.skip("PyMuPDF is required for selected-candidate rendering.")
+    import common
+    import plan_figure_table_decisions as pftd
+
+    pdf_path = tmp_path / "paper.pdf"
+    doc = fitz.open()
+    try:
+        page1 = doc.new_page(width=200.0, height=300.0)
+        page1.draw_rect(
+            fitz.Rect(15.0, 20.0, 185.0, 120.0),
+            color=(0.1, 0.3, 0.7),
+            fill=(0.92, 0.96, 1.0),
+            width=2.0,
+        )
+        page1.insert_text((25.0, 70.0), "Figure 1A: vector & text", fontsize=10)
+        page1.draw_rect(
+            fitz.Rect(15.0, 150.0, 185.0, 260.0),
+            color=(0.7, 0.2, 0.1),
+            fill=(1.0, 0.95, 0.92),
+            width=1.5,
+        )
+        page1.insert_text((25.0, 200.0), "Figure 1B: second crop on page 1", fontsize=10)
+
+        page2 = doc.new_page(width=200.0, height=300.0)
+        page2.draw_rect(
+            fitz.Rect(20.0, 40.0, 180.0, 180.0),
+            color=(0.1, 0.5, 0.2),
+            fill=(0.92, 1.0, 0.94),
+            width=2.0,
+        )
+        page2.insert_text((30.0, 110.0), "Table 1: page 2 crop", fontsize=10)
+        doc.save(pdf_path)
+    finally:
+        doc.close()
+
+    def build_fixture(run_dir: Path) -> tuple[dict, dict, dict, Path]:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        specs = [
+            ("figure", "Figure 1a", 1, [15.0, 20.0, 185.0, 120.0]),
+            ("figure", "Figure 1b", 1, [15.0, 150.0, 185.0, 260.0]),
+            ("table", "Table 1", 2, [20.0, 40.0, 180.0, 180.0]),
+        ]
+        manifest_figs = []
+        manifest_tables = []
+        plan_figs = []
+        fig_assets = []
+        for kind, label, page_num, bbox in specs:
+            low_res = run_dir / f"page_{page_num:03d}_{label.lower().replace(' ', '_')}.png"
+            low_res.write_bytes(b"low-res")
+            entry = {"id": label, "caption": f"Caption for {label}", "page": page_num}
+            if kind == "figure":
+                manifest_figs.append(entry)
+            else:
+                manifest_tables.append(entry)
+            plan_figs.append(
+                {
+                    "id": label,
+                    "kind": "method_overview" if kind == "figure" else "table_result",
+                    "section": "方法主线",
+                    "priority": 1,
+                    "figure_asset_candidate": {
+                        "filename": low_res.name,
+                        "path": str(low_res),
+                        "candidate_status": "usable_candidate",
+                    },
+                }
+            )
+            fig_assets.append(
+                {
+                    "label": label,
+                    "page_number": page_num,
+                    "bbox_pt": bbox,
+                    "path": str(low_res),
+                    "page_preview_path": str(run_dir / f"page_{page_num:03d}.png"),
+                }
+            )
+        source_manifest = {
+            "paper_id": "paper:parity",
+            "raw_sections_path": str(run_dir / "nonexistent_raw_sections.jsonl"),
+            "captions": {"figures": manifest_figs, "tables": manifest_tables},
+        }
+        manifest_path = write_json(run_dir / "source_manifest.json", source_manifest)
+        figures = {"output_language": "zh-CN", "figure_plan": {"figures": plan_figs}}
+        assets = {"pdf_path": str(pdf_path), "figure_assets": fig_assets}
+        return source_manifest, figures, assets, manifest_path
+
+    pil_manifest, pil_figures, pil_assets, pil_manifest_path = build_fixture(tmp_path / "pil_run")
+    open_calls: list[Path] = []
+    displaylist_pages: list[int] = []
+    disk_hash_calls: list[str] = []
+
+    real_open = common.fitz.open
+
+    class _TrackedPage:
+        def __init__(self, page) -> None:
+            self._page = page
+
+        @property
+        def rect(self):
+            return self._page.rect
+
+        def get_displaylist(self):
+            displaylist_pages.append(self._page.number + 1)
+            return self._page.get_displaylist()
+
+    class _TrackedDoc:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __getitem__(self, index: int):
+            return _TrackedPage(self._inner[index])
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def tracked_open(path, *args, **kwargs):
+        open_calls.append(Path(path))
+        return _TrackedDoc(real_open(path, *args, **kwargs))
+
+    real_file_sha256 = pftd.file_sha256
+
+    def tracked_file_sha256(path: str) -> str:
+        disk_hash_calls.append(path)
+        return real_file_sha256(path)
+
+    monkeypatch.setattr(common.fitz, "open", tracked_open)
+    monkeypatch.setattr(pftd, "file_sha256", tracked_file_sha256)
+
+    pil_decisions = pftd.build_decisions(
+        pil_manifest,
+        pil_figures,
+        str(pil_manifest_path),
+        pil_assets,
+    )
+
+    assert len(open_calls) == 1
+    assert displaylist_pages == [1, 2]
+    assert disk_hash_calls == []
+    assert len(pil_decisions) == 3
+    for item in pil_decisions:
+        out_path = Path(item["source_image_path"])
+        assert out_path.is_file()
+        assert item["source_image_sha256"] == hashlib.sha256(out_path.read_bytes()).hexdigest()
+        assert item["review_evidence"]["render_dpi"] == 300
+
+    # Now re-run with PIL disabled to verify MuPDF fallback & exact pixel parity.
+    monkeypatch.setattr(common.fitz, "open", real_open)
+    monkeypatch.setattr(pftd, "Image", None)
+    mupdf_manifest, mupdf_figures, mupdf_assets, mupdf_manifest_path = build_fixture(
+        tmp_path / "mupdf_run"
+    )
+    mupdf_decisions = pftd.build_decisions(
+        mupdf_manifest,
+        mupdf_figures,
+        str(mupdf_manifest_path),
+        mupdf_assets,
+    )
+
+    for pil_item, mupdf_item in zip(pil_decisions, mupdf_decisions):
+        pil_pix = fitz.Pixmap(pil_item["source_image_path"])
+        mupdf_pix = fitz.Pixmap(mupdf_item["source_image_path"])
+        assert (pil_pix.width, pil_pix.height, pil_pix.n) == (
+            mupdf_pix.width,
+            mupdf_pix.height,
+            mupdf_pix.n,
+        )
+        assert pil_pix.samples == mupdf_pix.samples
+        assert pil_item["review_evidence"]["normalized_bbox"] == mupdf_item["review_evidence"]["normalized_bbox"]
+
+
+def test_encode_pixmap_png_falls_back_on_nonstandard_stride_or_colorspace() -> None:
+    import plan_figure_table_decisions as pftd
+
+    class _FakePixmap:
+        def __init__(self, n: int, alpha: int, width: int, height: int, stride: int) -> None:
+            self.n = n
+            self.alpha = alpha
+            self.width = width
+            self.height = height
+            self.stride = stride
+            self.samples = b"\x00" * (stride * height)
+            self.tobytes_calls = 0
+
+        def tobytes(self, fmt: str) -> bytes:
+            assert fmt == "png"
+            self.tobytes_calls += 1
+            return b"fallback-png"
+
+    cmyk_pix = _FakePixmap(n=4, alpha=0, width=4, height=4, stride=16)
+    padded_pix = _FakePixmap(n=3, alpha=0, width=4, height=4, stride=16)
+
+    assert pftd._encode_pixmap_png(cmyk_pix) == b"fallback-png"
+    assert cmyk_pix.tobytes_calls == 1
+    assert pftd._encode_pixmap_png(padded_pix) == b"fallback-png"
+    assert padded_pix.tobytes_calls == 1

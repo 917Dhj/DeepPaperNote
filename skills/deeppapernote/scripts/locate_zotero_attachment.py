@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from common import emit, normalize_whitespace
@@ -70,17 +71,42 @@ def locate_attachment(attachment_key: str, filename: str, storage_roots: list[Pa
                 return directory, choose_pdf_file(directory, filename)
 
     if filename:
-        lower_filename = filename.lower()
+        target_filename = filename.casefold()
+        has_separator = os.sep in filename or bool(os.altsep and os.altsep in filename)
         for root in storage_roots:
-            for child in root.iterdir():
-                if not child.is_dir():
-                    continue
-                candidate = child / filename
-                if candidate.exists() and candidate.is_file():
-                    return child, candidate
-                for pdf in child.glob("*.pdf"):
-                    if pdf.name.lower() == lower_filename:
-                        return child, pdf
+            try:
+                root_entries = os.scandir(root)
+            except OSError:
+                continue
+            with root_entries:
+                for child_entry in root_entries:
+                    if not child_entry.is_dir():
+                        continue
+                    if has_separator:
+                        child = Path(child_entry.path)
+                        candidate = child / filename
+                        if candidate.exists() and candidate.is_file():
+                            return child, candidate
+                        continue
+                    try:
+                        child_entries = os.scandir(child_entry.path)
+                    except OSError:
+                        continue
+                    casefold_match: Path | None = None
+                    with child_entries:
+                        for entry in child_entries:
+                            if entry.name == filename and entry.is_file():
+                                return Path(child_entry.path), Path(entry.path)
+                            if casefold_match is None:
+                                name_folded = entry.name.casefold()
+                                if (
+                                    name_folded.endswith(".pdf")
+                                    and name_folded == target_filename
+                                    and entry.is_file()
+                                ):
+                                    casefold_match = Path(entry.path)
+                    if casefold_match is not None:
+                        return Path(child_entry.path), casefold_match
     return None, None
 
 

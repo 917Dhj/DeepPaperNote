@@ -14,6 +14,7 @@ the link target prefers the note in the run's output language.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -21,9 +22,11 @@ from typing import Any
 from _frontmatter import FrontmatterError, parse_frontmatter
 from _note_paths import configured_obsidian_vault
 from citation_links import (
+    _NONWORD_NONSPACE_RE,
     _candidate_arxiv_ids,
     _candidate_doi,
     _contains_key,
+    _contains_normalized_key,
     _frontmatter_fields,
     _h1_title,
     _match_key,
@@ -41,6 +44,7 @@ MAX_RELATED = 15
 PROPERTY_FIELDS = ("methods", "datasets", "tasks")
 LANG_SUFFIX_RE = re.compile(r"\.(zh-CN|en)$")
 WIKILINK_RE = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
+_WIKILINK_FULL_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
 
 
 def _empty(status: str) -> dict[str, Any]:
@@ -49,7 +53,7 @@ def _empty(status: str) -> dict[str, Any]:
 
 def _link_text(value: str) -> str:
     """`[[target|label]]` -> label, `[[target]]` -> target, plain text unchanged."""
-    match = re.fullmatch(r"\[\[([^\[\]]+)\]\]", value.strip())
+    match = _WIKILINK_FULL_RE.fullmatch(value.strip())
     if match is None:
         return normalize_whitespace(value)
     target, _, label = match.group(1).partition("|")
@@ -66,7 +70,8 @@ def _as_list(value: object) -> list[str]:
 
 def _read_note(path: Path) -> dict[str, Any] | None:
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="ignore")[:8192]
+        with path.open("r", encoding="utf-8-sig", errors="ignore") as handle:
+            text = handle.read(8192)
     except OSError:
         return None
     try:
@@ -100,13 +105,61 @@ def _merge(values: list[str]) -> list[str]:
     return list(seen.values())
 
 
+def _build_text_key_matchers(text_keys: list[str]) -> list[tuple[str, tuple[str, ...], str]]:
+    matchers: list[tuple[str, tuple[str, ...], str]] = []
+    for key in text_keys:
+        norm_key = _match_key(key)
+        if not norm_key:
+            continue
+        compact_key = norm_key.replace(" ", "")
+        matchers.append(
+            (
+                norm_key,
+                tuple(norm_key.split()),
+                compact_key if len(compact_key) >= COMPACT_MATCH_MIN_CHARS else "",
+            )
+        )
+    return matchers
+
+
+def _build_field_matchers(
+    paper: dict[str, Any],
+) -> dict[str, list[tuple[str, str, tuple[str, ...]]]]:
+    matchers: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {}
+    for field in (*PROPERTY_FIELDS, "aliases"):
+        entries: list[tuple[str, str, tuple[str, ...]]] = []
+        for value in paper.get(field, ()):
+            if len(value) < 2:
+                continue
+            norm_value = _match_key(value)
+            if norm_value:
+                entries.append((value, norm_value, tuple(norm_value.split())))
+        matchers[field] = entries
+    return matchers
+
+
 def _paper_groups(
     base_dir: Path, vault: Path, language: str, own_directory: Path | None
 ) -> list[dict]:
-    groups: dict[tuple[Path, str], list[dict]] = {}
-    for path in sorted(base_dir.glob("**/*.md")):
-        if own_directory is not None and path.parent.resolve() == own_directory:
+    md_paths: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(os.fspath(base_dir), followlinks=False):
+        current_dir = Path(dirpath)
+        if own_directory is not None and current_dir.resolve() == own_directory:
+            dirnames.clear()
             continue
+        has_md = any(name.endswith(".md") for name in filenames)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".") and not (has_md and d == "images")
+        ]
+        for filename in filenames:
+            if filename.endswith(".md"):
+                md_paths.append(current_dir / filename)
+    md_paths.sort()
+
+    groups: dict[tuple[Path, str], list[dict]] = {}
+    for path in md_paths:
         note = _read_note(path)
         if note is None:
             continue
@@ -117,32 +170,34 @@ def _paper_groups(
     for (_, base), notes in groups.items():
         chosen = next((note for note in notes if note["language"] == language), notes[0])
         aliases = _merge([alias for note in notes for alias in note["aliases"]])
-        papers.append(
-            {
-                "target": chosen["path"].stem,
-                "title": chosen["title"],
-                "vault_relative_path": chosen["path"].relative_to(vault).as_posix(),
-                "dois": set().union(*(note["dois"] for note in notes)),
-                "arxiv_ids": set().union(*(note["arxiv_ids"] for note in notes)),
-                "aliases": aliases,
-                "text_keys": _merge(
-                    [
-                        key
-                        for value in [base, *(note["title"] for note in notes), *aliases]
-                        if (key := _safe_text_key(value))
-                    ]
-                ),
-                **{
-                    field: _merge([value for note in notes for value in note[field]])
-                    for field in PROPERTY_FIELDS
-                },
-            }
+        text_keys = _merge(
+            [
+                key
+                for value in [base, *(note["title"] for note in notes), *aliases]
+                if (key := _safe_text_key(value))
+            ]
         )
+        paper: dict[str, Any] = {
+            "target": chosen["path"].stem,
+            "title": chosen["title"],
+            "vault_relative_path": chosen["path"].relative_to(vault).as_posix(),
+            "dois": set().union(*(note["dois"] for note in notes)),
+            "arxiv_ids": set().union(*(note["arxiv_ids"] for note in notes)),
+            "aliases": aliases,
+            "text_keys": text_keys,
+            **{
+                field: _merge([value for note in notes for value in note[field]])
+                for field in PROPERTY_FIELDS
+            },
+        }
+        paper["_text_key_matchers"] = _build_text_key_matchers(text_keys)
+        paper["_field_matchers"] = _build_field_matchers(paper)
+        papers.append(paper)
     return papers
 
 
 def _compact(value: str) -> str:
-    return re.sub(r"\s+", "", _match_key(value))
+    return _match_key(value).replace(" ", "")
 
 
 def _cites_text_key(text: str, compact_text: str, key: str) -> bool:
@@ -153,6 +208,20 @@ def _cites_text_key(text: str, compact_text: str, key: str) -> bool:
 
 
 def _cited(papers: list[dict], references: list[dict]) -> list[dict]:
+    doi_index: dict[str, list[dict]] = {}
+    arxiv_index: dict[str, list[dict]] = {}
+    paper_matchers: list[tuple[dict, list[tuple[str, tuple[str, ...], str]]]] = []
+    for paper in papers:
+        for doi in paper["dois"]:
+            doi_index.setdefault(doi, []).append(paper)
+        for arxiv_id in paper["arxiv_ids"]:
+            arxiv_index.setdefault(arxiv_id, []).append(paper)
+        matchers = paper.get("_text_key_matchers")
+        if matchers is None:
+            matchers = _build_text_key_matchers(paper.get("text_keys", []))
+        if matchers:
+            paper_matchers.append((paper, matchers))
+
     cited: dict[str, dict] = {}
     for reference in references:
         if not isinstance(reference, dict):
@@ -164,56 +233,106 @@ def _cited(papers: list[dict], references: list[dict]) -> list[dict]:
         text = normalize_whitespace(f"{raw} {display}")
         doi = _candidate_doi(reference, text)
         arxiv_ids = _candidate_arxiv_ids(reference, text)
-        tiers = []
+
+        reason = ""
+        matches: list[dict] = []
         if doi:
-            tiers.append(("doi", [paper for paper in papers if doi in paper["dois"]]))
-        if arxiv_ids:
-            tiers.append(
-                ("arxiv_id", [paper for paper in papers if arxiv_ids & paper["arxiv_ids"]])
-            )
-        compact_text = _compact(text)
-        tiers.append(
-            (
-                "title_or_alias",
-                [
-                    p
-                    for p in papers
-                    if any(_cites_text_key(text, compact_text, key) for key in p["text_keys"])
-                ],
-            )
-        )
-        for reason, matches in tiers:
-            if not matches:
-                continue
-            if len(matches) == 1 and matches[0]["target"] not in cited:
-                paper = matches[0]
-                cited[paper["target"]] = {
-                    "target": paper["target"],
-                    "title": paper["title"],
-                    "vault_relative_path": paper["vault_relative_path"],
-                    "match_reason": reason,
-                    "reference": display,
-                    **{field: paper[field] for field in PROPERTY_FIELDS},
-                }
-            break  # an ambiguous tier drops the reference instead of guessing
-        if len(cited) >= MAX_CITED:
-            break
+            doi_matches = doi_index.get(doi)
+            if doi_matches:
+                reason = "doi"
+                matches = doi_matches
+
+        if not matches and arxiv_ids:
+            seen_ids: set[int] = set()
+            arxiv_matches: list[dict] = []
+            for aid in arxiv_ids:
+                for paper in arxiv_index.get(aid, ()):
+                    pid = id(paper)
+                    if pid not in seen_ids:
+                        seen_ids.add(pid)
+                        arxiv_matches.append(paper)
+                        if len(arxiv_matches) > 1:
+                            break
+                if len(arxiv_matches) > 1:
+                    break
+            if arxiv_matches:
+                reason = "arxiv_id"
+                matches = arxiv_matches
+
+        if not matches and paper_matchers:
+            ref_norm = _match_key(text)
+            if ref_norm:
+                ref_padded = f" {ref_norm} "
+                ref_tokens = set(ref_norm.split())
+                ref_has_nonword = bool(_NONWORD_NONSPACE_RE.search(ref_norm))
+                compact_text = ref_norm.replace(" ", "")
+                title_matches: list[dict] = []
+                for paper, matchers in paper_matchers:
+                    for norm_key, norm_tokens, compact_key in matchers:
+                        if _contains_normalized_key(
+                            ref_norm,
+                            norm_key,
+                            raw_padded=ref_padded,
+                            raw_tokens=ref_tokens,
+                            raw_has_nonword=ref_has_nonword,
+                            needle_tokens=norm_tokens,
+                        ) or (compact_key and compact_key in compact_text):
+                            title_matches.append(paper)
+                            break
+                    if len(title_matches) > 1:
+                        break
+                if title_matches:
+                    reason = "title_or_alias"
+                    matches = title_matches
+
+        if len(matches) == 1 and matches[0]["target"] not in cited:
+            paper = matches[0]
+            cited[paper["target"]] = {
+                "target": paper["target"],
+                "title": paper["title"],
+                "vault_relative_path": paper["vault_relative_path"],
+                "match_reason": reason,
+                "reference": display,
+                **{field: paper[field] for field in PROPERTY_FIELDS},
+            }
+            if len(cited) >= MAX_CITED:
+                break
     return list(cited.values())
 
 
 def _related(papers: list[dict], body_text: str, exclude: set[str]) -> list[dict]:
+    body_norm = _match_key(body_text)
+    if not body_norm:
+        return []
+    body_padded = f" {body_norm} "
+    body_tokens = set(body_norm.split())
+    body_has_nonword = bool(_NONWORD_NONSPACE_RE.search(body_norm))
+    needle_cache: dict[str, bool] = {}
     scored = []
     for paper in papers:
         if paper["target"] in exclude:
             continue
-        matched = {
-            field: [
-                value
-                for value in paper[field]
-                if len(value) >= 2 and _contains_key(body_text, value)
-            ]
-            for field in (*PROPERTY_FIELDS, "aliases")
-        }
+        field_matchers = paper.get("_field_matchers")
+        if field_matchers is None:
+            field_matchers = _build_field_matchers(paper)
+        matched: dict[str, list[str]] = {}
+        for field in (*PROPERTY_FIELDS, "aliases"):
+            hits: list[str] = []
+            for value, norm_value, norm_tokens in field_matchers[field]:
+                hit = needle_cache.get(norm_value)
+                if hit is None:
+                    hit = _contains_normalized_key(
+                        body_norm,
+                        norm_value,
+                        raw_padded=body_padded,
+                        raw_tokens=body_tokens,
+                        raw_has_nonword=body_has_nonword,
+                        needle_tokens=norm_tokens,
+                    )
+                    needle_cache[norm_value] = hit
+                if hit:
+                    hits.append(value)
+            matched[field] = hits
         distinct = {value.casefold() for values in matched.values() for value in values}
         strong = len(matched["datasets"]) + len(matched["tasks"])
         if len(distinct) < 2 and strong < 1:
@@ -278,18 +397,29 @@ def generated_wikilinks(text: str) -> list[str]:
     return targets
 
 
-def _vault_link_keys(vault: Path) -> set[str]:
+def _vault_link_keys(vault: Path, *, skip_image_dirs: bool = False) -> set[str]:
+    root_str = os.fspath(vault)
     keys: set[str] = set()
-    for path in vault.rglob("*"):
-        relative = path.relative_to(vault)
-        if any(part.startswith(".") for part in relative.parts) or not path.is_file():
-            continue
-        posix = relative.as_posix()
-        keys.add(path.name.casefold())
-        keys.add(posix.casefold())
-        if path.suffix == ".md":
-            keys.add(path.stem.casefold())
-            keys.add(posix[: -len(".md")].casefold())
+    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
+        if skip_image_dirs and any(name.endswith(".md") for name in filenames):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "images"]
+        else:
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        rel_dir = os.path.relpath(dirpath, root_str)
+        if rel_dir == ".":
+            prefix = ""
+        else:
+            prefix = (rel_dir.replace("\\", "/") if os.sep == "\\" else rel_dir) + "/"
+        for filename in filenames:
+            if filename.startswith("."):
+                continue
+            name_cf = filename.casefold()
+            posix_cf = (prefix + filename).casefold()
+            keys.add(name_cf)
+            keys.add(posix_cf)
+            if filename.endswith(".md"):
+                keys.add(name_cf[:-3])
+                keys.add(posix_cf[:-3])
     return keys
 
 
@@ -298,7 +428,14 @@ def unresolved_wikilinks(text: str, vault: Path) -> list[str]:
     targets = generated_wikilinks(text)
     if not targets:
         return []
-    keys = _vault_link_keys(vault)
+    need_image_dirs = any(
+        "images/" in folded
+        or folded.startswith("images")
+        or Path(folded).suffix not in ("", ".md", ".en", ".zh-cn")
+        for target in targets
+        for folded in (target.casefold().lstrip("/"),)
+    )
+    keys = _vault_link_keys(vault, skip_image_dirs=not need_image_dirs)
     missing = []
     for target in targets:
         folded = target.casefold().lstrip("/")

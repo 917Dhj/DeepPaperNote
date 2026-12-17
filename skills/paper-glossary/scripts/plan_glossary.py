@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import string
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +21,7 @@ from glossary_common import (
     maybe_load_json_record,
     normalize_whitespace,
     proposal_sha256,
+    re_ignorecase_key,
     review_sha256,
     selection_sha256,
 )
@@ -27,6 +29,7 @@ from link_glossary_terms import (
     _fenced_code_spans,
     _inline_code_spans,
     _markdown_link_spans,
+    _merge_spans,
     _scan_markdown_label,
 )
 
@@ -66,6 +69,14 @@ URL_RE = re.compile(r"https?://\S+")
 REFERENCE_TAIL_RE = re.compile(
     r"(?ims)^#{1,6}\s*(?:references|参考文献|引用)\s*$.*\Z"
 )
+_NON_NEWLINE_RE = re.compile(r"[^\r\n]")
+_EMPHASIS_PUNCT_RE = re.compile(r"[.!?。！？,:;；]")
+_EMPHASIS_LETTER_RE = re.compile(r"[A-Za-z\u0080-\uffff]")
+_ASCII_ALPHA_RE = re.compile(r"[A-Za-z]")
+_KEYWORD_SPLIT_RE = re.compile(r"[·;,、]|\s{2,}")
+_TITLECASE_SPLIT_RE = re.compile(r"[ -]")
+_TWO_UPPER_RE = re.compile(r"[A-Z].*[A-Z]")
+_ASCII_ALNUM = frozenset(string.ascii_letters + string.digits)
 EMPHASIS_RE = re.compile(
     r"(?:(?:\*\*|__)([^\n*_]{2,80})(?:\*\*|__)|"
     r"(?:\*|_)([^\n*_]{2,80})(?:\*|_))"
@@ -304,38 +315,61 @@ def _evidence_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _mask_span(characters: list[str], start: int, end: int) -> None:
-    for index in range(start, end):
-        if characters[index] not in "\r\n":
-            characters[index] = " "
-
-
 @lru_cache(maxsize=256)
 def _candidate_prose_with_offsets(text: str) -> str:
-    characters = list(text)
     fenced = _fenced_code_spans(text)
     inline = _inline_code_spans(text, fenced)
-    protected = sorted([*fenced, *inline])
+    protected = _merge_spans([*fenced, *inline])
     links = _markdown_link_spans(text, protected)
+    mask_spans: list[tuple[int, int]] = [*fenced, *inline]
     for start, end in links:
         label_start = start + 1 if text[start] == "!" else start
         label = _scan_markdown_label(text, label_start)
         if label is None:
-            _mask_span(characters, start, end)
+            mask_spans.append((start, end))
             continue
         _, label_end = label
-        _mask_span(characters, start, label_start + 1)
-        _mask_span(characters, label_end - 1, end)
-    for start, end in [*fenced, *inline]:
-        _mask_span(characters, start, end)
+        mask_spans.append((start, label_start + 1))
+        mask_spans.append((label_end - 1, end))
     for pattern in (URL_RE, REFERENCE_TAIL_RE):
         for match in pattern.finditer(text):
-            _mask_span(characters, match.start(), match.end())
-    return "".join(characters)
+            mask_spans.append((match.start(), match.end()))
+    if not mask_spans:
+        return text
+    merged = _merge_spans(mask_spans)
+    if not merged:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        if cursor < start:
+            parts.append(text[cursor:start])
+        parts.append(_NON_NEWLINE_RE.sub(" ", text[start:end]))
+        cursor = end
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _candidate_prose(text: str) -> str:
     return _candidate_prose_with_offsets(text)
+
+
+def _prepare_evidence(
+    records: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], str, str, str]]:
+    prepared: list[tuple[dict[str, Any], str, str, str]] = []
+    for record in _evidence_records(records):
+        text = str(record.get("text", ""))
+        prose = _candidate_prose_with_offsets(text)
+        prepared.append((record, text, prose, re_ignorecase_key(prose)))
+    return prepared
+
+
+def _effective_characters_from_prepared(
+    prepared: list[tuple[dict[str, Any], str, str, str]],
+) -> int:
+    return sum(len("".join(prose.split())) for _, _, prose, _ in prepared)
 
 
 def effective_prose_text(records: list[dict[str, Any]]) -> str:
@@ -355,8 +389,9 @@ def shortlist_limit(effective_characters: int) -> int:
     return 35
 
 
+@lru_cache(maxsize=1024)
 def _term_pattern(term: str) -> re.Pattern[str]:
-    if re.fullmatch(r"[\x00-\x7f]+", term):
+    if term and term.isascii():
         return re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE)
     return re.compile(re.escape(term), re.IGNORECASE)
 
@@ -369,33 +404,107 @@ def _snippet(text: str, start: int, end: int) -> str:
     return prefix + normalize_whitespace(text[left:right]) + suffix
 
 
-def _non_overlapping_matches(forms: list[str], text: str) -> list[tuple[int, int]]:
-    spans = {
+def _form_matches(
+    form: str,
+    text: str,
+    *,
+    form_key: str | None = None,
+    folded_text: str | None = None,
+) -> list[tuple[int, int]]:
+    if (
+        form
+        and form_key is not None
+        and folded_text is not None
+        and len(form_key) == len(form)
+        and len(folded_text) == len(text)
+    ):
+        form_len = len(form_key)
+        matches: list[tuple[int, int]] = []
+        if form.isascii():
+            text_len = len(text)
+            pos = folded_text.find(form_key, 0)
+            while pos != -1:
+                end = pos + form_len
+                if (pos == 0 or text[pos - 1] not in _ASCII_ALNUM) and (
+                    end == text_len or text[end] not in _ASCII_ALNUM
+                ):
+                    matches.append((pos, end))
+                    pos = folded_text.find(form_key, end)
+                else:
+                    pos = folded_text.find(form_key, pos + 1)
+            return matches
+        pos = folded_text.find(form_key, 0)
+        while pos != -1:
+            end = pos + form_len
+            matches.append((pos, end))
+            pos = folded_text.find(form_key, end)
+        return matches
+    return [
         (match.start(), match.end())
-        for form in forms
         for match in _term_pattern(form).finditer(text)
-    }
+    ]
+
+
+def _non_overlapping_matches(
+    forms: list[str],
+    text: str,
+    *,
+    form_keys: list[tuple[str, str]] | None = None,
+    folded_text: str | None = None,
+) -> list[tuple[int, int]]:
+    if form_keys is None:
+        if len(forms) == 1 and forms[0]:
+            return _form_matches(forms[0], text)
+        spans = {
+            span
+            for form in forms
+            for span in _form_matches(form, text)
+        }
+    else:
+        if len(form_keys) == 1 and form_keys[0][0]:
+            form, key = form_keys[0]
+            return _form_matches(form, text, form_key=key, folded_text=folded_text)
+        spans = {
+            span
+            for form, key in form_keys
+            for span in _form_matches(form, text, form_key=key, folded_text=folded_text)
+        }
+    if not spans:
+        return []
     selected: list[tuple[int, int]] = []
+    last_start = -1
+    last_end = -1
     for start, end in sorted(
         spans, key=lambda span: (span[0], -(span[1] - span[0]), span[1])
     ):
-        if any(
-            start < selected_end and selected_start < end
-            for selected_start, selected_end in selected
-        ):
+        if start < last_end and (start < end or last_start < end):
             continue
         selected.append((start, end))
+        if end > last_end:
+            last_start = start
+            last_end = end
     return selected
 
 
-def _find_occurrences_for_forms(
-    forms: list[str], records: list[dict[str, Any]]
+def _find_occurrences_for_forms_prepared(
+    forms: list[str],
+    prepared_evidence: list[tuple[dict[str, Any], str, str, str]],
 ) -> tuple[int, list[dict[str, Any]]]:
     total = 0
     anchors: list[dict[str, Any]] = []
-    for record in _evidence_records(records):
-        text = str(record.get("text", ""))
-        matches = _non_overlapping_matches(forms, _candidate_prose_with_offsets(text))
+    form_keys = [(form, re_ignorecase_key(form)) for form in forms]
+    for record, text, prose, folded_prose in prepared_evidence:
+        active_forms = [
+            (form, key) for form, key in form_keys if key in folded_prose
+        ]
+        if not active_forms:
+            continue
+        matches = _non_overlapping_matches(
+            [form for form, _ in active_forms],
+            prose,
+            form_keys=active_forms,
+            folded_text=folded_prose,
+        )
         if not matches:
             continue
         total += len(matches)
@@ -411,6 +520,12 @@ def _find_occurrences_for_forms(
                 }
             )
     return total, anchors
+
+
+def _find_occurrences_for_forms(
+    forms: list[str], records: list[dict[str, Any]]
+) -> tuple[int, list[dict[str, Any]]]:
+    return _find_occurrences_for_forms_prepared(forms, _prepare_evidence(records))
 
 
 def find_occurrences(term: str, records: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any]]]:
@@ -432,13 +547,15 @@ def triage_terms(terms: list[str], records: list[dict[str, Any]]) -> list[dict[s
 
 
 def _is_acronym(token: str) -> bool:
-    if len(token) < 2 or token in CANDIDATE_STOPWORDS:
+    if len(token) < 2 or token in CANDIDATE_STOPWORDS or token.islower():
         return False
+    if token.isascii():
+        return _TWO_UPPER_RE.search(token) is not None
     return sum(1 for ch in token if ch.isupper()) >= 2
 
 
 def _titlecase_ok(phrase: str) -> bool:
-    head = re.split(r"[ -]", phrase, maxsplit=1)[0]
+    head = _TITLECASE_SPLIT_RE.split(phrase, maxsplit=1)[0]
     return head not in TITLECASE_STOP_HEADS
 
 
@@ -446,7 +563,7 @@ def _extract_keywords(records: list[dict[str, Any]]) -> list[str]:
     for record in records:
         match = KEYWORDS_LINE_RE.search(str(record.get("text", "")))
         if match:
-            parts = re.split(r"[·;,、]|\s{2,}", match.group(1))
+            parts = _KEYWORD_SPLIT_RE.split(match.group(1))
             return [normalize_whitespace(part) for part in parts if normalize_whitespace(part)]
     return []
 
@@ -482,22 +599,23 @@ def _emphasis_candidate(value: str) -> str:
         not candidate
         or len(candidate) > 80
         or len(candidate.split()) > MAX_EMPHASIS_WORDS
-        or re.search(r"[.!?。！？,:;；]", candidate)
-        or not re.search(r"[A-Za-z\u0080-\uffff]", candidate)
+        or _EMPHASIS_PUNCT_RE.search(candidate)
+        or not _EMPHASIS_LETTER_RE.search(candidate)
     ):
         return ""
-    if re.search(r"[A-Za-z]", candidate) and not _english_emphasis_term_shape(candidate):
+    if _ASCII_ALPHA_RE.search(candidate) and not _english_emphasis_term_shape(candidate):
         return ""
     if CJK_RE.search(candidate) and not _chinese_emphasis_term_shape(candidate):
         return ""
     return candidate
 
 
-def propose_candidates(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    evidence = _evidence_records(records)
+def _propose_candidates_with_effective_chars(
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    prepared = _prepare_evidence(records)
     cleaned_evidence = [
-        {**record, "text": _candidate_prose(str(record.get("text", "")))}
-        for record in evidence
+        {**record, "text": prose} for record, _, prose, _ in prepared
     ]
     categories: dict[str, tuple[str, str, list[str]]] = {}
 
@@ -514,36 +632,38 @@ def propose_candidates(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     for keyword in _extract_keywords(cleaned_evidence):
         add(keyword, "keyword")
-    for record in cleaned_evidence:
-        for match in EMPHASIS_RE.finditer(str(record.get("text", ""))):
+    for _, _, prose, _ in prepared:
+        for match in EMPHASIS_RE.finditer(prose):
             candidate = _emphasis_candidate(match.group(1) or match.group(2) or "")
             if candidate:
                 add(candidate, "emphasis")
-        for match in STRONG_RE.finditer(str(record.get("text", ""))):
+        for match in STRONG_RE.finditer(prose):
             candidate = _emphasis_candidate(match.group(1))
             if candidate:
                 add(candidate, "emphasis")
-    for record in cleaned_evidence:
-        for match in PAREN_EXPANSION_RE.finditer(str(record.get("text", ""))):
+    for _, _, prose, _ in prepared:
+        for match in PAREN_EXPANSION_RE.finditer(prose):
             if _titlecase_ok(match.group(1)):
                 add(match.group(1), "full-name")
             if _is_acronym(match.group(2)):
                 add(match.group(2), "acronym-or-model")
-    for record in cleaned_evidence:
-        for match in TOKEN_RE.finditer(str(record.get("text", ""))):
+    for _, _, prose, _ in prepared:
+        for match in TOKEN_RE.finditer(prose):
             if _is_acronym(match.group(0)):
                 add(match.group(0), "acronym-or-model")
-    for record in cleaned_evidence:
-        for match in TITLECASE_RE.finditer(str(record.get("text", ""))):
+    for _, _, prose, _ in prepared:
+        for match in TITLECASE_RE.finditer(prose):
             if _titlecase_ok(match.group(0)):
                 add(match.group(0), "term-phrase")
-    for record in cleaned_evidence:
-        for match in GREEK_RE.finditer(str(record.get("text", ""))):
+    for _, _, prose, _ in prepared:
+        for match in GREEK_RE.finditer(prose):
             add(match.group(0), "symbol")
 
     results: list[dict[str, Any]] = []
     for term, category, surface_forms in categories.values():
-        occurrences, anchors = _find_occurrences_for_forms(surface_forms, records)
+        occurrences, anchors = _find_occurrences_for_forms_prepared(
+            surface_forms, prepared
+        )
         if category == "term-phrase" and occurrences < 2:
             continue
         if occurrences == 0 and category not in ("keyword", "symbol"):
@@ -567,18 +687,23 @@ def propose_candidates(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             str(item["term"]).lower(),
         )
     )
-    effective_characters = sum(
-        1 for character in effective_prose_text(records) if not character.isspace()
-    )
-    return results[: shortlist_limit(effective_characters) + POOL_BUFFER]
+    effective_characters = _effective_characters_from_prepared(prepared)
+    return results[: shortlist_limit(effective_characters) + POOL_BUFFER], effective_characters
+
+
+def propose_candidates(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    candidates, _ = _propose_candidates_with_effective_chars(records)
+    return candidates
 
 
 def _proposal_summary(
-    records: list[dict[str, Any]], candidates: list[dict[str, Any]]
+    records: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    *,
+    effective_characters: int | None = None,
 ) -> dict[str, int]:
-    effective_characters = sum(
-        1 for character in effective_prose_text(records) if not character.isspace()
-    )
+    if effective_characters is None:
+        effective_characters = len("".join(effective_prose_text(records).split()))
     return {
         "effective_body_characters": effective_characters,
         "shortlist_limit": shortlist_limit(effective_characters),
@@ -590,8 +715,10 @@ def _proposal_artifact(
     manifest: dict[str, Any], records: list[dict[str, Any]]
 ) -> dict[str, Any]:
     paper_id = str(manifest.get("paper_id", ""))
-    candidates = propose_candidates(records)
-    summary = _proposal_summary(records, candidates)
+    candidates, effective_characters = _propose_candidates_with_effective_chars(records)
+    summary = _proposal_summary(
+        records, candidates, effective_characters=effective_characters
+    )
     source_sha256 = canonical_sha256(
         {"paper_id": paper_id, "manifest": manifest, "records": records}
     )
@@ -714,10 +841,11 @@ def _validated_review(
 def _triage_candidates(
     candidates: list[dict[str, Any]], records: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
+    prepared = _prepare_evidence(records)
     results: list[dict[str, Any]] = []
     for candidate in candidates:
         forms = candidate["surface_forms"]
-        occurrences, anchors = _find_occurrences_for_forms(forms, records)
+        occurrences, anchors = _find_occurrences_for_forms_prepared(forms, prepared)
         found = occurrences > 0
         results.append(
             {

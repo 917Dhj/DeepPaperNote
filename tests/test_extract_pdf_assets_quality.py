@@ -1810,3 +1810,313 @@ def test_quality_classification_accepts_visual_dense_figure_with_embedded_text()
 
     assert signals["visual_quality_status"] == "usable"
     assert "large_text_block_suspected" not in signals["quality_reason_codes"]
+
+
+def test_extract_pdf_assets_reuses_persisted_caption_anchors_when_provenance_matches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import extract_pdf_assets
+    import extract_source_text
+
+    pdf_path = tmp_path / "paper.pdf"
+    write_captioned_figure_pdf(pdf_path)
+    fetch_path = tmp_path / "fetch.json"
+    write_fetch_input(fetch_path, pdf_path, title="Caption Anchor Reuse")
+
+    manifest_path = tmp_path / "paper_source_manifest.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_source_text.py",
+            "--input",
+            str(fetch_path),
+            "--output",
+            str(manifest_path),
+        ],
+    )
+    extract_source_text.main()
+
+    def fail_if_called(_doc):
+        raise AssertionError("select_caption_blocks should not run when manifest matches")
+
+    monkeypatch.setattr(extract_pdf_assets, "select_caption_blocks", fail_if_called)
+    output_path = tmp_path / "assets.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_pdf_assets.py",
+            "--input",
+            str(fetch_path),
+            "--source-manifest",
+            str(manifest_path),
+            "--output",
+            str(output_path),
+            "--assets-dir",
+            str(tmp_path / "assets"),
+        ],
+    )
+    extract_pdf_assets.main()
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert [asset["label"] for asset in payload["figure_assets"]] == ["Figure 1"]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing_file",
+        "mismatched_sha256",
+        "empty_sha256",
+        "mismatched_total_pages",
+        "corrupt_caption_anchors",
+        "invalid_json",
+        "non_object_json",
+        "unhashable_kind",
+        "overflow_bbox",
+    ],
+)
+def test_extract_pdf_assets_falls_back_on_missing_or_mismatched_source_manifest(
+    tmp_path: Path, monkeypatch, mutation: str
+) -> None:
+    import extract_pdf_assets
+    import extract_source_text
+
+    pdf_path = tmp_path / "paper.pdf"
+    write_captioned_figure_pdf(pdf_path)
+    fetch_path = tmp_path / "fetch.json"
+    write_fetch_input(fetch_path, pdf_path, title="Manifest Fallback")
+
+    manifest_path = tmp_path / "paper_source_manifest.json"
+    if mutation != "missing_file":
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "extract_source_text.py",
+                "--input",
+                str(fetch_path),
+                "--output",
+                str(manifest_path),
+            ],
+        )
+        extract_source_text.main()
+        if mutation == "invalid_json":
+            manifest_path.write_text("{corrupt json", encoding="utf-8")
+        elif mutation == "non_object_json":
+            manifest_path.write_text("[]", encoding="utf-8")
+        else:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if mutation == "mismatched_sha256":
+                manifest["source_sha256"] = "0" * 64
+            elif mutation == "empty_sha256":
+                manifest["source_sha256"] = ""
+            elif mutation == "mismatched_total_pages":
+                manifest["pdf"]["total_pages"] = 99
+            elif mutation == "corrupt_caption_anchors":
+                manifest["caption_anchors"] = {"schema_version": 999, "by_page": {}}
+            elif mutation == "unhashable_kind":
+                manifest["caption_anchors"]["by_page"]["1"][0]["kind"] = ["figure"]
+            elif mutation == "overflow_bbox":
+                manifest["caption_anchors"]["by_page"]["1"][0]["bbox"] = [0, 0, 10, 10**400]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    fallback_calls = 0
+    real_select = extract_pdf_assets.select_caption_blocks
+
+    def counting_select(doc):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return real_select(doc)
+
+    monkeypatch.setattr(extract_pdf_assets, "select_caption_blocks", counting_select)
+    output_path = tmp_path / "assets.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_pdf_assets.py",
+            "--input",
+            str(fetch_path),
+            "--source-manifest",
+            str(manifest_path),
+            "--output",
+            str(output_path),
+            "--assets-dir",
+            str(tmp_path / "assets"),
+        ],
+    )
+    extract_pdf_assets.main()
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert fallback_calls == 1
+    assert [asset["label"] for asset in payload["figure_assets"]] == ["Figure 1"]
+
+
+def test_extract_pdf_assets_falls_back_when_pdf_bytes_change_with_stale_record_sha256(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import extract_pdf_assets
+    import extract_source_text
+
+    pdf_path = tmp_path / "paper.pdf"
+    write_captioned_figure_pdf(pdf_path)
+    fetch_path = tmp_path / "fetch.json"
+    write_fetch_input(fetch_path, pdf_path, title="Stale Record SHA256")
+
+    manifest_path = tmp_path / "paper_source_manifest.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_source_text.py",
+            "--input",
+            str(fetch_path),
+            "--output",
+            str(manifest_path),
+        ],
+    )
+    extract_source_text.main()
+
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=600.0, height=800.0)
+        page.draw_rect(fitz.Rect(80.0, 100.0, 520.0, 320.0), fill=(0.2, 0.5, 0.7))
+        page.insert_text((80.0, 340.0), "Figure 2. Replaced PDF with same page count.", fontsize=10)
+        doc.save(pdf_path)
+    finally:
+        doc.close()
+
+    fallback_calls = 0
+    real_select = extract_pdf_assets.select_caption_blocks
+
+    def counting_select(opened_doc):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return real_select(opened_doc)
+
+    monkeypatch.setattr(extract_pdf_assets, "select_caption_blocks", counting_select)
+    output_path = tmp_path / "assets.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_pdf_assets.py",
+            "--input",
+            str(fetch_path),
+            "--source-manifest",
+            str(manifest_path),
+            "--output",
+            str(output_path),
+            "--assets-dir",
+            str(tmp_path / "assets"),
+        ],
+    )
+    extract_pdf_assets.main()
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert fallback_calls == 1
+    assert [asset["label"] for asset in payload["figure_assets"]] == ["Figure 2"]
+
+
+@pytest.mark.parametrize("disable_attr", ["Image", "ImageDraw"])
+def test_render_grid_preview_falls_back_to_mupdf_when_pil_unavailable(
+    monkeypatch, disable_attr: str
+) -> None:
+    if fitz is None:
+        pytest.skip("PyMuPDF is required for grid preview tests.")
+    import extract_pdf_assets
+
+    monkeypatch.setattr(extract_pdf_assets, disable_attr, None)
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=600.0, height=800.0)
+        png_bytes = extract_pdf_assets._render_grid_preview(
+            page, extract_pdf_assets.PAGE_PREVIEW_DPI
+        )
+    finally:
+        doc.close()
+
+    blank = fitz.Pixmap(png_bytes)
+    assert (blank.width, blank.height) == (800, 1067)
+    white = (255, 255, 255)
+    for fraction in (0.1, 0.5, 0.9):
+        x, y = int(blank.width * fraction), int(blank.height * fraction)
+        assert {blank.pixel(x - 1, 355), blank.pixel(x, 355)} != {white}
+        assert {blank.pixel(267, y - 1), blank.pixel(267, y)} != {white}
+    assert blank.pixel(440, 587) == white
+
+
+def test_page_layout_cache_reads_text_dict_once_per_page() -> None:
+    if fitz is None:
+        pytest.skip("PyMuPDF is required for layout cache tests.")
+    import extract_pdf_assets
+
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=600.0, height=800.0)
+        page.insert_textbox(
+            fitz.Rect(72, 100, 520, 260),
+            " ".join(["This paragraph is running prose for cache testing."] * 10),
+            fontsize=10,
+        )
+        dict_calls = 0
+
+        class CountingPageProxy:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def get_text(self, *args, **kwargs):
+                nonlocal dict_calls
+                if args and args[0] == "dict":
+                    dict_calls += 1
+                return self._inner.get_text(*args, **kwargs)
+
+        proxy = CountingPageProxy(page)
+        layout = extract_pdf_assets.PageLayoutCache(proxy)
+        _ = layout.text_lines
+        _ = layout.rows
+        _ = layout.body_text_blocks
+        _ = layout.paragraph_blocks()
+        _ = layout.paragraph_blocks(exclude_cell_blocks=True)
+        _ = layout.top_line_keys
+        _ = _count_paragraph_text_chars_in_bbox(
+            proxy, (0.0, 0.0, 600.0, 400.0), (0.0, 0.0, 10.0, 10.0), layout=layout
+        )
+
+        assert dict_calls == 1
+    finally:
+        doc.close()
+
+
+def test_non_zero_page_origin_crop_from_page_image_aligns_with_bbox() -> None:
+    if fitz is None:
+        pytest.skip("PyMuPDF is required for page-origin crop tests.")
+    import extract_pdf_assets
+
+    if extract_pdf_assets.Image is None:
+        pytest.skip("PIL is required for single-render page cropping.")
+
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=600.0, height=800.0)
+        page.set_cropbox(fitz.Rect(60.0, 80.0, 560.0, 760.0))
+        box = (120.0, 160.0, 320.0, 280.0)
+        page.draw_rect(fitz.Rect(*box), fill=(0.1, 0.3, 0.8), color=(0.1, 0.3, 0.8))
+
+        page_image = extract_pdf_assets._render_page_image(
+            page, extract_pdf_assets.PAGE_PREVIEW_DPI
+        )
+        cropped_bytes = extract_pdf_assets._crop_from_page_image(
+            page_image, page.rect, box, extract_pdf_assets.PAGE_PREVIEW_DPI
+        )
+        pix = fitz.Pixmap(cropped_bytes)
+        center = pix.pixel(pix.width // 2, pix.height // 2)
+        assert center != (255, 255, 255)
+        assert center[2] > center[0]
+    finally:
+        doc.close()

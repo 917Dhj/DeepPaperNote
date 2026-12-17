@@ -268,6 +268,8 @@ def prepare_steps(
             str(scripts_dir / "extract_pdf_assets.py"),
             "--input",
             str(paths["fetch"]),
+            "--source-manifest",
+            str(paths["source_manifest"]),
             "--assets-dir",
             str(paths["assets_directory"]),
             "--output",

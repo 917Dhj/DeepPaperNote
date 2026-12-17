@@ -87,6 +87,13 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Local library queries should never inherit a corporate/system HTTP proxy.
+_DEFAULT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
 def _normalized_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {str(key).lower(): str(value) for key, value in headers.items()}
 
@@ -102,14 +109,9 @@ def _read_limited(response: Any, limit: int) -> bytes:
 
 
 def _default_transport(url: str, headers: dict[str, str], timeout: float) -> HttpResult:
-    # Local library queries should never inherit a corporate/system HTTP proxy.
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    )
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with opener.open(request, timeout=timeout) as response:
+        with _DEFAULT_OPENER.open(request, timeout=timeout) as response:
             return HttpResult(
                 status=int(getattr(response, "status", 200)),
                 headers=_normalized_headers(response.headers),
@@ -655,9 +657,16 @@ def _attach_local_pdf(
         record["zotero_attachment_status"] = "not_found"
         return record
 
+    prioritized = sorted(
+        ((_attachment_priority(item), item) for item in candidates),
+        key=lambda pair: (tuple(-score for score in pair[0]), str(pair[1].get("key", ""))),
+    )
     local_candidates: list[tuple[dict[str, Any], str]] = []
     attachment_errors: list[str] = []
-    for attachment in sorted(candidates, key=lambda item: str(item.get("key", ""))):
+    best_priority: tuple[int, int, int, int] | None = None
+    for priority, attachment in prioritized:
+        if best_priority is not None and priority < best_priority:
+            break
         try:
             file_url = client.get_attachment_file_url(str(attachment.get("key", "")))
             local_path = existing_pdf_from_file_url(file_url)
@@ -666,14 +675,20 @@ def _attach_local_pdf(
             continue
         if local_path:
             local_candidates.append((attachment, local_path))
+            if best_priority is None:
+                best_priority = priority
 
     if preferred_key:
         preferred = [pair for pair in local_candidates if pair[0].get("key") == preferred_key]
         if preferred:
             local_candidates = preferred
     if local_candidates:
-        best_priority = max(_attachment_priority(item) for item, _ in local_candidates)
-        best = [pair for pair in local_candidates if _attachment_priority(pair[0]) == best_priority]
+        resolved_best_priority = max(_attachment_priority(item) for item, _ in local_candidates)
+        best = [
+            pair
+            for pair in local_candidates
+            if _attachment_priority(pair[0]) == resolved_best_priority
+        ]
         distinct_paths = {path for _, path in best}
         if len(distinct_paths) == 1:
             attachment, local_path = best[0]

@@ -28,20 +28,23 @@ from wiki_vault import (
     TAG_PREFIX,
     domain_tag,
     is_paper_folder,
+    iter_markdown_files,
     locate,
-    markdown_files,
     note_tags,
+    parse_frontmatter,
     read_text,
     sha256_bytes,
     sha256_file,
+    split_frontmatter,
+    tags_from_fields,
     valid_new_domain_name,
     vault_lock,
     visible,
 )
 
 LIST_KEYS = ("renames", "moves", "flatten", "wrap", "retag")
-WIKI_TARGET_RE = re.compile(r"(?<=\[\[)([^\]|#\n]+)")
-MARKDOWN_TARGET_RE = re.compile(r"(?<=\]\()(<?)([^)\s>]+)")
+WIKI_TARGET_RE = re.compile(r"\[\[([^\]|#\n]+)")
+MARKDOWN_TARGET_RE = re.compile(r"\]\((<?)([^)\s>]+)")
 YAML_SPECIAL_RE = re.compile(r"""[:#\[\]{},&*!|>'"%@`]""")
 
 
@@ -74,35 +77,122 @@ class Program:
 
 # --- text rewriting ------------------------------------------------------------
 
-
-def _rewrite_target(target: str, mapping: list[tuple[str, str]]) -> str | None:
-    forms = (
-        (lambda s: s),
-        (lambda s: s.replace(" ", "%20")),
-        (lambda s: quote(s, safe="/")),
-    )
-    for old, new in mapping:
-        for form in forms:
-            prefix = form(old)
-            if target == prefix or target.startswith(prefix + "/"):
-                return form(new) + target[len(prefix):]
-    return None
+_MISSING = object()
 
 
-def rewrite_links(text: str, mapping: list[tuple[str, str]]) -> str:
+class PrefixIndex:
+    """Slash-boundary prefix lookup with longest-prefix-first precedence and memoization."""
+
+    def __init__(
+        self,
+        exact_map: dict[str, str],
+        first_segments: frozenset[str],
+        depths: tuple[int, ...],
+    ) -> None:
+        self._exact_map = exact_map
+        self._first_segments = first_segments
+        self._depths = depths
+        self._max_depth = depths[0] if depths else 0
+        self._cache: dict[str, str | None] = {}
+
+    @classmethod
+    def from_mapping(
+        cls,
+        mapping: list[tuple[str, str]],
+        *,
+        include_encoded: bool = True,
+    ) -> PrefixIndex:
+        exact_map: dict[str, str] = {}
+        ordered = sorted(mapping, key=lambda pair: len(pair[0]), reverse=True)
+        for old, new in ordered:
+            if include_encoded:
+                forms = (
+                    (old, new),
+                    (old.replace(" ", "%20"), new.replace(" ", "%20")),
+                    (quote(old, safe="/"), quote(new, safe="/")),
+                )
+            else:
+                forms = ((old, new),)
+            for old_form, new_form in forms:
+                if old_form not in exact_map:
+                    exact_map[old_form] = new_form
+        return cls._build(exact_map)
+
+    @classmethod
+    def from_paths(cls, paths: list[str]) -> PrefixIndex:
+        return cls._build({path: path for path in paths})
+
+    @classmethod
+    def _build(cls, exact_map: dict[str, str]) -> PrefixIndex:
+        if not exact_map:
+            return cls({}, frozenset(), ())
+        first_segments: set[str] = set()
+        depth_set: set[int] = set()
+        for prefix in exact_map:
+            slash = prefix.find("/")
+            first_segments.add(prefix if slash == -1 else prefix[:slash])
+            depth_set.add(prefix.count("/"))
+        return cls(exact_map, frozenset(first_segments), tuple(sorted(depth_set, reverse=True)))
+
+    def __bool__(self) -> bool:
+        return bool(self._exact_map)
+
+    def rewrite(self, target: str) -> str | None:
+        cached = self._cache.get(target, _MISSING)
+        if cached is not _MISSING:
+            return cached  # type: ignore[return-value]
+        if not self._exact_map:
+            return None
+        slash = target.find("/")
+        first = target if slash == -1 else target[:slash]
+        if first not in self._first_segments:
+            self._cache[target] = None
+            return None
+        parts = target.split("/", self._max_depth + 1)
+        n_parts = len(parts)
+        exact_map = self._exact_map
+        for depth in self._depths:
+            if n_parts > depth:
+                prefix = "/".join(parts[: depth + 1])
+                new_prefix = exact_map.get(prefix)
+                if new_prefix is not None:
+                    result = new_prefix + target[len(prefix) :]
+                    self._cache[target] = result
+                    return result
+        self._cache[target] = None
+        return None
+
+    def matches(self, target: str) -> bool:
+        return self.rewrite(target) is not None
+
+
+def _rewrite_target(target: str, mapping: list[tuple[str, str]] | PrefixIndex) -> str | None:
+    index = mapping if isinstance(mapping, PrefixIndex) else PrefixIndex.from_mapping(mapping)
+    return index.rewrite(target)
+
+
+def rewrite_links(text: str, mapping: list[tuple[str, str]] | PrefixIndex) -> str:
     """Rewrite `[[…]]` and `](…)` targets that start with an old vault-relative path."""
     if not mapping:
         return text
+    index = mapping if isinstance(mapping, PrefixIndex) else PrefixIndex.from_mapping(mapping)
+    rewrite = index.rewrite
 
-    def wiki(match: re.Match) -> str:
-        new = _rewrite_target(match.group(1), mapping)
-        return match.group(1) if new is None else new
+    if "[[" in text:
+        def wiki(match: re.Match) -> str:
+            new = rewrite(match.group(1))
+            return match.group(0) if new is None else "[[" + new
 
-    def markdown(match: re.Match) -> str:
-        new = _rewrite_target(match.group(2), mapping)
-        return match.group(0) if new is None else match.group(1) + new
+        text = WIKI_TARGET_RE.sub(wiki, text)
 
-    return MARKDOWN_TARGET_RE.sub(markdown, WIKI_TARGET_RE.sub(wiki, text))
+    if "](" in text:
+        def markdown(match: re.Match) -> str:
+            new = rewrite(match.group(2))
+            return match.group(0) if new is None else "](" + match.group(1) + new
+
+        text = MARKDOWN_TARGET_RE.sub(markdown, text)
+
+    return text
 
 
 def _yaml_item(tag: str) -> str:
@@ -114,7 +204,10 @@ def normalize_tags(text: str, domain: str, old_domain: str = "") -> str:
     bom = "﻿" if text.startswith("﻿") else ""
     newline = "\r\n" if "\r\n" in text else "\n"
     body = text.removeprefix("﻿").replace("\r\n", "\n")
-    tags = note_tags(body)
+    block, _ = split_frontmatter(body)
+    if block is None:
+        return text
+    tags = tags_from_fields(parse_frontmatter(block))
     if tags is None:
         return text
     wanted = domain_tag(domain)
@@ -128,9 +221,8 @@ def normalize_tags(text: str, domain: str, old_domain: str = "") -> str:
             normalized.append(topic)
     if normalized == tags:
         return text
-    end = re.search(r"^---[ \t]*$", body[4:], flags=re.MULTILINE)
-    lines = body[4 : 4 + end.start()].split("\n")
-    rest = body[4 + end.start():]
+    lines = block.split("\n")
+    rest = body[4 + len(block) :]
     rendered = ["tags:"] + [f"  - {_yaml_item(tag)}" for tag in normalized]
     start = next((i for i, line in enumerate(lines) if (m := KEY_RE.match(line)) and m.group(1) == "tags"), None)
     if start is None:
@@ -141,7 +233,9 @@ def normalize_tags(text: str, domain: str, old_domain: str = "") -> str:
             stop += 1
         lines[start:stop] = rendered
     result = "---\n" + "\n".join(lines) + rest
-    return bom + result.replace("\n", newline)
+    if newline != "\n":
+        result = result.replace("\n", newline)
+    return bom + result
 
 
 # --- planning -------------------------------------------------------------------
@@ -165,7 +259,8 @@ def build(vault: Path, papers_dir: str, plan: dict, today: str) -> Program:
     located_language = locate(vault=str(vault))["language"]
     program = Program(vault=vault, papers_dir=papers_dir, language=language or located_language)
     root = vault / papers_dir
-    scan = scan_library.scan(vault, papers_dir, program.language)
+    file_cache: dict[str, bytes] = {}
+    scan = scan_library.scan(vault, papers_dir, program.language, file_cache=file_cache)
     papers = {paper["id"]: paper for paper in scan["papers"]}
     on_disk = [domain["name"] for domain in scan["domains"]]
     convention = scan["domains_file"]["domains"]
@@ -310,12 +405,12 @@ def build(vault: Path, papers_dir: str, plan: dict, today: str) -> Program:
             program.moves.append({"paper": paper_id, "from": paper_id, "to": destination})
             mapping.append((f"{prefix}/{paper_id}", f"{prefix}/{destination}"))
     mapping.sort(key=lambda pair: len(pair[0]), reverse=True)
+    link_index = PrefixIndex.from_mapping(mapping, include_encoded=True)
+    path_index = PrefixIndex.from_mapping(mapping, include_encoded=False)
 
     def final_path(relative: str) -> str:
-        for old, new in mapping:
-            if relative == old or relative.startswith(old + "/"):
-                return new + relative[len(old):]
-        return relative
+        rewritten = path_index.rewrite(relative)
+        return relative if rewritten is None else rewritten
 
     # Text edits.
     retag_folders = {
@@ -323,14 +418,17 @@ def build(vault: Path, papers_dir: str, plan: dict, today: str) -> Program:
         for paper_id in papers
         if final[paper_id] != papers[paper_id]["domain"] or paper_id in retag_ids
     }
-    for path in markdown_files(vault):
-        relative = path.relative_to(vault).as_posix()
-        original = read_text(path)
-        text = rewrite_links(original, mapping)
+    flattened_parents = {child: outer for outer, children, _ in program.flattens for child in children}
+    for full_path, relative in iter_markdown_files(vault):
+        raw = file_cache.get(full_path)
+        if raw is None:
+            with open(full_path, "rb") as stream:
+                raw = stream.read()
+        original = raw.decode("utf-8", errors="replace")
+        text = rewrite_links(original, link_index)
         kinds = ["links"] if text != original else []
         parent = relative.rsplit("/", 1)[0]
-        flattened_parent = next((outer for outer, children, _ in program.flattens if parent in children), None)
-        retag = retag_folders.get(flattened_parent or parent)
+        retag = retag_folders.get(flattened_parents.get(parent, parent))
         if retag is not None:
             tagged = normalize_tags(text, *retag)
             if tagged != text:
@@ -338,12 +436,19 @@ def build(vault: Path, papers_dir: str, plan: dict, today: str) -> Program:
                 text = tagged
         if kinds:
             program.edits[relative] = {
-                "final": final_path(relative), "text": text, "kinds": sorted(kinds),
-                "before_sha256": sha256_bytes(path.read_bytes()),
+                "final": final_path(relative),
+                "text": text,
+                "kinds": sorted(kinds),
+                "before_sha256": sha256_bytes(raw),
+                "before_text": original,
             }
 
     domains_path = vault / DOMAINS_RELATIVE_PATH
-    program.domains_before = read_text(domains_path) if domains_path.is_file() else None
+    domains_raw = file_cache.get(str(domains_path))
+    if domains_raw is None and domains_path.is_file():
+        domains_raw = domains_path.read_bytes()
+    program.domains_before = domains_raw.decode("utf-8", errors="replace") if domains_raw is not None else None
+    domains_before_sha = sha256_bytes(domains_raw) if domains_raw is not None else ""
     program.domains_text = domains_file.render(rendered_domains, program.language, today)
 
     for domain in on_disk:
@@ -360,7 +465,7 @@ def build(vault: Path, papers_dir: str, plan: dict, today: str) -> Program:
         "moves": program.moves, "wraps": program.wraps,
         "flattens": [[outer, children] for outer, children, _ in program.flattens],
         "mkdirs": program.mkdirs, "rmdirs": program.rmdirs,
-        "domains_before": sha256_file(domains_path),
+        "domains_before": domains_before_sha,
     }, ensure_ascii=False, sort_keys=True).encode())
     return program
 
@@ -399,11 +504,13 @@ def preview_payload(program: Program) -> dict:
 # --- applying -------------------------------------------------------------------
 
 
-def _write(path: Path, text: str) -> None:
+def _write(path: Path, text: str) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.organize-tmp")
-    temporary.write_bytes(text.encode("utf-8"))
+    encoded = text.encode("utf-8")
+    temporary.write_bytes(encoded)
     os.replace(temporary, path)
+    return encoded
 
 
 def _remove_dir(path: Path) -> dict:
@@ -467,18 +574,18 @@ def execute(program: Program) -> list[dict]:
             steps.append({"kind": "move", "from": source, "to": destination})
         for edit in program.edits.values():
             target = vault / edit["final"]
-            before = read_text(target)
-            _write(target, edit["text"])
+            before = edit["before_text"] if "before_text" in edit else read_text(target)
+            written = _write(target, edit["text"])
             steps.append({"kind": "edit", "path": edit["final"], "kinds": edit["kinds"],
-                          "before_text": before, "after_sha256": sha256_file(target)})
+                          "before_text": before, "after_sha256": sha256_bytes(written)})
         domains_path = vault / DOMAINS_RELATIVE_PATH
         if not domains_path.parent.exists():
             domains_path.parent.mkdir(parents=True)
             steps.append({"kind": "mkdir", "path": DOMAINS_RELATIVE_PATH.parent.as_posix()})
         if program.domains_text != program.domains_before:
-            _write(domains_path, program.domains_text)
+            written = _write(domains_path, program.domains_text)
             steps.append({"kind": "edit", "path": DOMAINS_RELATIVE_PATH.as_posix(), "kinds": ["domains"],
-                          "before_text": program.domains_before, "after_sha256": sha256_file(domains_path)})
+                          "before_text": program.domains_before, "after_sha256": sha256_bytes(written)})
         for relative in program.rmdirs:
             target = vault / relative
             if any(visible(child) for child in target.iterdir()):
@@ -542,22 +649,46 @@ def verify(vault: Path, papers_dir: str) -> dict:
                 issues.append(f"moved item is missing: {step['to']}")
             old_paths.append(step["from"])
     prefix = papers_dir.strip("/")
-    for path in markdown_files(vault):
-        text = read_text(path)
-        targets = [m.group(1) for m in WIKI_TARGET_RE.finditer(text)]
-        targets += [unquote(m.group(2)) for m in MARKDOWN_TARGET_RE.finditer(text)]
-        for target in targets:
-            if any(target == old or target.startswith(old + "/") for old in old_paths):
-                issues.append(f"link to an old path in {path.relative_to(vault).as_posix()}: {target}")
+    old_index = PrefixIndex.from_paths(old_paths)
+    tag_check_paths = {
+        step["path"]
+        for step in log["steps"]
+        if step["kind"] == "edit" and "tags" in step.get("kinds", [])
+    }
+    seen_texts: dict[str, str] = {}
+    if old_index:
+        matches_old = old_index.matches
+        for full_path, relative in iter_markdown_files(vault):
+            with open(full_path, "rb") as stream:
+                text = stream.read().decode("utf-8", errors="replace")
+            if relative in tag_check_paths:
+                seen_texts[relative] = text
+            if "[[" in text:
+                for m in WIKI_TARGET_RE.finditer(text):
+                    target = m.group(1)
+                    if matches_old(target):
+                        issues.append(f"link to an old path in {relative}: {target}")
+            if "](" in text:
+                for m in MARKDOWN_TARGET_RE.finditer(text):
+                    raw_target = m.group(2)
+                    target = unquote(raw_target) if "%" in raw_target else raw_target
+                    if matches_old(target):
+                        issues.append(f"link to an old path in {relative}: {target}")
     for step in log["steps"]:
         if step["kind"] == "edit" and "tags" in step.get("kinds", []):
-            note = vault / step["path"]
-            parts = Path(step["path"]).relative_to(prefix).parts if note.is_file() else ()
+            rel = step["path"]
+            text = seen_texts.get(rel)
+            if text is None:
+                note = vault / rel
+                if not note.is_file():
+                    continue
+                text = read_text(note)
+            parts = Path(rel).relative_to(prefix).parts
             if len(parts) >= 3:
-                tags = note_tags(read_text(note)) or []
+                tags = note_tags(text) or []
                 papers_tags = [tag for tag in tags if tag.startswith(TAG_PREFIX)]
                 if papers_tags != [domain_tag(parts[0])]:
-                    issues.append(f"tags do not name the domain in {step['path']}: {papers_tags}")
+                    issues.append(f"tags do not name the domain in {rel}: {papers_tags}")
     domains_path = vault / DOMAINS_RELATIVE_PATH
     listed = domains_file.parse(read_text(domains_path))["domains"] if domains_path.is_file() else {}
     root = vault / papers_dir

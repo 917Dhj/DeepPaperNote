@@ -2181,3 +2181,151 @@ def test_inspect_note_plan_accepts_valid_plan(tmp_path) -> None:
     found, issues = inspect_note_plan(plan_path)
     assert found is True
     assert issues == []
+
+
+def test_mixed_language_issues_parity_across_nested_h2_h3_sections() -> None:
+    zh_note = "\n".join(
+        [
+            "# Paper",
+            "",
+            "## 核心信息",
+            "- 标题: A long English title with the and of in metadata",
+            "这里是核心信息里的句子 with an untranslated clause in the metadata section.",
+            "",
+            "## 方法",
+            "### 方法流程",
+            "模型在这里给出说明 with a clear english clause in the middle of Chinese prose.",
+            "### 细节说明",
+            "第二段纯中文描述，不应当被误报。",
+            "```python",
+            "## 核心信息",
+            "这里是代码块里的句子 with an english clause that must stay ignored.",
+            "```",
+            "代码块之后已经回到核心信息标题下 with an english clause matching section_name_for_line.",
+            "",
+            "## 深度分析",
+            "### 子分析一",
+            "这里再次出现中文混合 this is an english clause inside nested h3 section.",
+            "",
+            "## 关联",
+            "### 库内笔记",
+            "关联节下允许英文标题 with the and of in the citation line.",
+            "### 关键前置文献",
+            "- Smith et al. 2024. This is a full English citation title with the and of（基线）",
+            "",
+            "## 局限",
+            "离开关联节之后再次出现 this is an english clause that must be flagged.",
+        ]
+    )
+
+    lines = zh_note.splitlines()
+    # Public helpers remain intact and track nested H2/H3 transitions accurately.
+    assert lint_note.section_name_for_line(lines, 8) == "方法"
+    assert lint_note.subsection_name_for_line(lines, 8) == "方法流程"
+    assert lint_note.section_name_for_line(lines, 10) == "方法"
+    assert lint_note.subsection_name_for_line(lines, 10) == "细节说明"
+    assert lint_note.section_name_for_line(lines, 19) == "深度分析"
+    assert lint_note.subsection_name_for_line(lines, 19) == "子分析一"
+    assert lint_note.section_name_for_line(lines, 28) == "局限"
+    assert lint_note.subsection_name_for_line(lines, 28) == ""
+
+    lint_note.configure_output_language("zh-CN")
+    zh_issues = mixed_language_issues(zh_note)
+    assert [item["line_number"] for item in zh_issues] == [9, 20, 29]
+
+    en_note = "\n".join(
+        [
+            "# Paper",
+            "",
+            "## Core Information",
+            "- Title: `中文标题`",
+            "### Metadata Detail",
+            "Metadata note citing `中文术语` stays exempt.",
+            "",
+            "## Method",
+            "### Workflow",
+            "Here is stray 中文 inside an English subsection.",
+            "",
+            "## Connections",
+            "### In-Vault Notes",
+            "- [[中文笔记|中文标题]] (extends): Valid connection wikilink.",
+            "### Key Prior Work",
+            "- Author 2024. `中文原题` (baseline)",
+            "",
+            "## Limitations",
+            "Another stray 中文 outside exempt sections.",
+        ]
+    )
+    lint_note.configure_output_language("en")
+    en_issues = mixed_language_issues(en_note)
+    assert [item["line_number"] for item in en_issues] == [10, 19]
+
+
+def test_lint_note_main_reads_plan_path_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    note_path = tmp_path / "Paper.md"
+    plan_path = tmp_path / "Paper.plan.json"
+    output_path = tmp_path / "Paper.lint.json"
+    note_text = _valid_note_text().replace(
+        "- 失败回溯机制可以迁移到论文精读流程：把证据缺失和模型总结不足记录成两类不同的状态，前提是每一步都有可判定的返回结果。",
+        "- **判断：**失败回溯机制可以迁移到论文精读流程，把证据缺失和模型总结不足记录成两类不同的状态。",
+    )
+    plan_payload = {
+        **_valid_plan_payload(),
+        "reader_research_direction": "可审计的多步问答代理",
+    }
+    note_path.write_text(note_text, encoding="utf-8")
+    plan_path.write_text(json.dumps(plan_payload, ensure_ascii=False), encoding="utf-8")
+    expected_sha = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+
+    resolved_plan = plan_path.resolve()
+    plan_opens = 0
+    real_open = Path.open
+
+    def counted_open(self: Path, *args, **kwargs):
+        nonlocal plan_opens
+        if self.resolve() == resolved_plan:
+            plan_opens += 1
+        return real_open(self, *args, **kwargs)
+
+    plan_json_loads = 0
+    real_json_loads = lint_note.json.loads
+
+    def counted_json_loads(raw: str, *args, **kwargs):
+        nonlocal plan_json_loads
+        if "可审计的多步问答代理" in raw:
+            plan_json_loads += 1
+        return real_json_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    monkeypatch.setattr(lint_note.json, "loads", counted_json_loads)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lint_note.py",
+            "--input",
+            str(note_path),
+            "--plan-file",
+            str(plan_path),
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    lint_note.main()
+
+    assert plan_opens == 1
+    assert plan_json_loads == 1
+    result = json.loads(output_path.read_text(encoding="utf-8"))
+    assert result["note_plan_sha256"] == expected_sha
+    assert result["passes_plan_gate"] is True
+    assert result["passes_basic_structure"] is True
+    assert result["passes_substantive_content"] is True
+
+    # Standalone Path compatibility remains intact for helpers.
+    assert lint_note.plan_paper_type(plan_path) == "method"
+    assert lint_note.plan_reader_research_direction(plan_path) == "可审计的多步问答代理"
+    assert lint_note.inspect_note_plan(plan_path, "zh-CN") == (True, [])

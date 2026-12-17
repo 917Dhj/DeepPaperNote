@@ -382,3 +382,57 @@ def test_admitted_target_directory_reads_the_preflight_payload(tmp_path: Path) -
     admission.write_text('{"status": "ok", "target_directory": "/vault/Papers/AI/X"}', encoding="utf-8")
     assert build_synthesis_bundle.admitted_target_directory(str(admission)) == "/vault/Papers/AI/X"
     assert build_synthesis_bundle.admitted_target_directory("") == ""
+
+
+def test_ambiguous_doi_drops_reference_without_falling_through_to_arxiv_or_title(tmp_path: Path) -> None:
+    papers = papers_dir(tmp_path)
+    (papers / "paper_a.md").write_text(
+        "---\ndoi: 10.1000/shared\narxiv_id: 2401.11111\ntitle: Unique Paper Alpha Title\n---\n# Alpha\n",
+        encoding="utf-8",
+    )
+    (papers / "paper_b.md").write_text(
+        "---\ndoi: 10.1000/shared\ntitle: Completely Different Beta Title\n---\n# Beta\n",
+        encoding="utf-8",
+    )
+    refs = [
+        {
+            "raw_text": "Unique Paper Alpha Title. arXiv:2401.11111 doi:10.1000/shared",
+            "display_text": "Unique Paper Alpha Title",
+        }
+    ]
+    assert cited_targets(tmp_path / "vault", refs) == []
+
+
+def test_ambiguous_arxiv_drops_reference_without_falling_through_to_title(tmp_path: Path) -> None:
+    papers = papers_dir(tmp_path)
+    (papers / "paper_a.md").write_text(
+        "---\narxiv_id: 2402.22222\ntitle: Unique Paper Gamma Title\n---\n# Gamma\n",
+        encoding="utf-8",
+    )
+    (papers / "paper_b.md").write_text(
+        "---\ndoi: 10.48550/arXiv.2402.22222\ntitle: Another Delta Paper\n---\n# Delta\n",
+        encoding="utf-8",
+    )
+    refs = [
+        {
+            "raw_text": "Unique Paper Gamma Title. arXiv:2402.22222",
+            "display_text": "Unique Paper Gamma Title",
+        }
+    ]
+    assert cited_targets(tmp_path / "vault", refs) == []
+
+
+def test_single_paper_matching_two_arxiv_ids_in_one_reference_is_not_ambiguous(tmp_path: Path) -> None:
+    papers = papers_dir(tmp_path)
+    (papers / "dual_arxiv.md").write_text(
+        "---\narxiv_id: 2403.11111\ndoi: 10.48550/arXiv.2403.22222\n---\n# Dual Arxiv\n",
+        encoding="utf-8",
+    )
+    refs = [
+        {
+            "arxiv_id": "2403.11111",
+            "raw_text": "Dual Arxiv Paper arXiv:2403.22222",
+            "display_text": "Dual Arxiv Paper",
+        }
+    ]
+    assert cited_targets(tmp_path / "vault", refs) == [("dual_arxiv", "arxiv_id")]

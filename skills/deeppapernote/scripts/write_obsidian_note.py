@@ -606,31 +606,55 @@ def resolve_obsidian_save_target(
     title: str,
     source_sha256: str,
     output_language: str,
+    pdf_digests: dict[Path, str] | None = None,
+    pdf_identities: dict[Path, dict] | None = None,
 ) -> tuple[Path, str, str, bool, str]:
     archive_input = getattr(args, "archive_input", {"title": title})
     details = getattr(args, "source_details", {})
     identity_path = resolve_obsidian_note_path(config, title=title, filename=args.filename)
     resolved_subdir = ""
+    vault_resolved = vault.resolve()
     try:
         candidates = directory_candidates(
-            vault, archive_input, source_sha256, identity_path.parent.name
+            vault,
+            archive_input,
+            source_sha256,
+            identity_path.parent.name,
+            pdf_digests=pdf_digests,
+            pdf_identities=pdf_identities,
         )
         existing_dir = select_directory(candidates, getattr(args, "target_directory", ""))
         if existing_dir:
-            registry = admit_directory(existing_dir, archive_input, source_sha256)
+            existing_dir_resolved = existing_dir.resolve()
+            registry = admit_directory(
+                existing_dir,
+                archive_input,
+                source_sha256,
+                observed_identity=getattr(args, "pdf_identity", None),
+                pdf_digests=pdf_digests,
+                pdf_identities=pdf_identities,
+            )
             if getattr(args, 'pdf_identity', None):
                 record_work_evidence(registry['work'], source_sha256, args.pdf_identity)
             source = register_source(registry, source_sha256, details)
             notes = source["notes"]
             if output_language in notes:
-                target_path = safe_path(existing_dir, notes[output_language]["filename"])
+                target_path = safe_path(
+                    existing_dir,
+                    notes[output_language]["filename"],
+                    root_resolved=existing_dir_resolved,
+                )
                 if not target_path.is_file():
                     raise ArchiveError("recorded_language_note_missing", [existing_dir])
             else:
-                target_path = safe_path(existing_dir, f"{source['note_stem']}.{output_language}.md")
+                target_path = safe_path(
+                    existing_dir,
+                    f"{source['note_stem']}.{output_language}.md",
+                    root_resolved=existing_dir_resolved,
+                )
             admission = (
                 "reuse_source_directory"
-                if read_record(existing_dir)
+                if (existing_dir / PAPER_DIRECTORY_SIDECAR).is_file()
                 else (
                     "reuse_pdf_directory"
                     if any(existing_dir.iterdir())
@@ -652,7 +676,7 @@ def resolve_obsidian_save_target(
             domain_routing_skipped = False
         args.archive_registry = registry
         args.admitted_asset_subdir = source["asset_subdir"]
-        if target_path.is_symlink() or not target_path.resolve().is_relative_to(vault.resolve()):
+        if target_path.is_symlink() or not target_path.resolve().is_relative_to(vault_resolved):
             raise ArchiveError("unsafe_archive_path", [target_path])
     except ArchiveError as exc:
         block_directory_conflict(
@@ -805,7 +829,12 @@ def require_safe_status_output(args, target_path: Path | None = None) -> None:
 
 
 def read_quality_inputs(
-    args, language: str, *, lint_note_sha256: str | None = None,
+    args,
+    language: str,
+    *,
+    lint_note_sha256: str | None = None,
+    plan: dict | None = None,
+    plan_sha256: str | None = None,
 ) -> tuple[str, str, dict, str, Path]:
     for value, name in (
         (args.content_file, "--content-file"), (args.plan_file, "--plan-file"),
@@ -821,12 +850,14 @@ def read_quality_inputs(
             "write_obsidian_note.py refused to write note because the final note "
             "changed after Final Note Lint; rerun lint under the same output_language."
         )
-    raw_plan = Path(args.plan_file).expanduser().read_bytes()
-    plan = json.loads(raw_plan.decode("utf-8-sig"))
+    if plan is None or plan_sha256 is None:
+        raw_plan = Path(args.plan_file).expanduser().read_bytes()
+        plan = json.loads(raw_plan.decode("utf-8-sig"))
+        plan_sha256 = hashlib.sha256(raw_plan).hexdigest()
     review_path = Path(args.final_quality_review).expanduser().resolve()
     review = strict_json_loads(review_path.read_text(encoding="utf-8-sig"))
     review_id = validate_quality(
-        review, note_sha256=note_sha256, plan_sha256=hashlib.sha256(raw_plan).hexdigest(),
+        review, note_sha256=note_sha256, plan_sha256=plan_sha256,
         plan=plan, language=language,
     )
     return note_text, note_sha256, review, review_id, review_path.with_suffix(".state.json")
@@ -862,6 +893,44 @@ def record_final_quality_review(args) -> None:
         raise SystemExit(1)
 
 
+def prepare_pdf_identity(
+    args: argparse.Namespace,
+    source_manifest: dict,
+    *,
+    pdf_digests: dict[Path, str],
+    pdf_identities: dict[Path, dict],
+) -> Path | None:
+    pdf_value = (source_manifest.get("pdf") or {}).get("path") or source_manifest.get(
+        "pdf_path", ""
+    )
+    pdf_path = Path(pdf_value).expanduser() if pdf_value else None
+    observed: dict | None = None
+    if pdf_path:
+        if not pdf_path.is_file() or file_sha256(pdf_path) != source_manifest["source_sha256"]:
+            raise SystemExit("Source Manifest PDF does not match source_sha256.")
+        resolved_pdf = pdf_path.resolve()
+        pdf_digests[resolved_pdf] = str(source_manifest["source_sha256"])
+        expected_work = work_identity(args.archive_input)
+        try:
+            observed = (
+                verify_pdf(pdf_path, args.archive_input)
+                if expected_work["identifiers"]
+                else pdf_identity(pdf_path)
+            )
+            args.pdf_identity = observed
+            pdf_identities[resolved_pdf] = observed
+            record_work_evidence(expected_work, source_manifest["source_sha256"], observed)
+            args.archive_input["work"] = expected_work
+        except ArchiveError as exc:
+            raise SystemExit(str(exc)) from exc
+    args.source_details = source_details(
+        args.archive_input,
+        None if observed is not None else pdf_path,
+        observed_identity=observed,
+    )
+    return pdf_path
+
+
 def main() -> None:
     args = parser().parse_args()
     if args.record_final_quality_review:
@@ -895,72 +964,57 @@ def main() -> None:
         raise SystemExit("write_obsidian_note.py requires --title or metadata with a title.")
 
     source_manifest = require_source_manifest(args.source_manifest)
+    source_sha256 = str(source_manifest["source_sha256"])
     args.archive_input = {**record, **source_manifest, "title": title}
     if not args.target_directory:
         args.target_directory = (source_manifest.get("archive_source") or {}).get(
             "target_directory", ""
         )
-    pdf_value = (source_manifest.get("pdf") or {}).get("path") or source_manifest.get(
-        "pdf_path", ""
-    )
-    pdf_path = Path(pdf_value).expanduser() if pdf_value else None
-    if pdf_path and (
-        not pdf_path.is_file() or file_sha256(pdf_path) != source_manifest["source_sha256"]
-    ):
-        raise SystemExit("Source Manifest PDF does not match source_sha256.")
-    if pdf_path:
-        expected_work = work_identity(args.archive_input)
-        try:
-            observed = (
-                verify_pdf(pdf_path, args.archive_input)
-                if expected_work["identifiers"]
-                else pdf_identity(pdf_path)
-            )
-            args.pdf_identity = observed
-            record_work_evidence(expected_work, source_manifest['source_sha256'], observed)
-            args.archive_input["work"] = expected_work
-        except ArchiveError as exc:
-            raise SystemExit(str(exc)) from exc
-    args.source_details = source_details(args.archive_input, pdf_path)
-    admission = "workspace"
-    domain_routing_skipped = False
-    approved_existing_note_sha256 = ""
-    if output_mode == "obsidian":
-        (
-            target_path,
-            resolved_subdir,
-            admission,
-            domain_routing_skipped,
-            approved_existing_note_sha256,
-        ) = resolve_obsidian_save_target(
-            args,
-            config,
-            root_path,
-            title=title,
-            source_sha256=str(source_manifest["source_sha256"]),
-            output_language=output_language,
-        )
-    else:
-        resolved_subdir = choose_domain(
-            args,
-            config,
-            source_sha256=str(source_manifest["source_sha256"]),
-            output_language=output_language,
-        )
-        target_path = resolve_obsidian_note_path(
-            config,
-            title=title,
-            subdir=resolved_subdir,
-            filename=args.filename,
-        )
-        require_safe_status_output(args, target_path)
-        args.admitted_asset_subdir = args.asset_subdir
 
-    domain = resolved_subdir or saved_domain(config, target_path)
-    new_domain = {"new_domain": getattr(args, "new_domain", False)}
-    if new_domain["new_domain"]:
-        new_domain["new_domain_reason"] = args.new_domain_reason.strip()
     if args.preflight:
+        pdf_digests: dict[Path, str] = {}
+        pdf_identities: dict[Path, dict] = {}
+        prepare_pdf_identity(
+            args, source_manifest, pdf_digests=pdf_digests, pdf_identities=pdf_identities
+        )
+        admission = "workspace"
+        domain_routing_skipped = False
+        if output_mode == "obsidian":
+            (
+                target_path,
+                resolved_subdir,
+                admission,
+                domain_routing_skipped,
+                _,
+            ) = resolve_obsidian_save_target(
+                args,
+                config,
+                root_path,
+                title=title,
+                source_sha256=source_sha256,
+                output_language=output_language,
+                pdf_digests=pdf_digests,
+                pdf_identities=pdf_identities,
+            )
+        else:
+            resolved_subdir = choose_domain(
+                args,
+                config,
+                source_sha256=source_sha256,
+                output_language=output_language,
+            )
+            target_path = resolve_obsidian_note_path(
+                config,
+                title=title,
+                subdir=resolved_subdir,
+                filename=args.filename,
+            )
+            require_safe_status_output(args, target_path)
+            args.admitted_asset_subdir = args.asset_subdir
+        domain = resolved_subdir or saved_domain(config, target_path)
+        new_domain = {"new_domain": getattr(args, "new_domain", False)}
+        if new_domain["new_domain"]:
+            new_domain["new_domain_reason"] = args.new_domain_reason.strip()
         emit(
             {
                 "status": "ok",
@@ -973,7 +1027,7 @@ def main() -> None:
                 "target_directory": str(target_path.parent),
                 "note_path": str(target_path),
                 "asset_subdir": args.admitted_asset_subdir,
-                "source_sha256": str(source_manifest["source_sha256"]),
+                "source_sha256": source_sha256,
                 "output_language": output_language,
                 **(
                     {
@@ -1004,14 +1058,19 @@ def main() -> None:
         args.grounding_lint_json, "lint_grounding.py", "Grounding Lint", output_language,
     )
     require_lint_gate(grounding, "passes_grounding", "grounding", args.grounding_lint_json)
-    if not args.plan_file or not Path(args.plan_file).expanduser().is_file():
+    plan_path = Path(args.plan_file).expanduser() if args.plan_file else None
+    if plan_path is None or not plan_path.is_file():
         raise SystemExit("Formal Save requires an existing Note Plan JSON file via --plan-file.")
-    try:
-        note_plan = maybe_load_json_record(args.plan_file)
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise SystemExit(f"Expected Note Plan JSON object: {args.plan_file}") from exc
-    if note_plan is None:
+    if plan_path.suffix.lower() != ".json":
         raise SystemExit(f"Expected Note Plan JSON object: {args.plan_file}")
+    try:
+        raw_plan = plan_path.read_bytes()
+        note_plan = json.loads(raw_plan.decode("utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Expected Note Plan JSON object: {args.plan_file}") from exc
+    if not isinstance(note_plan, dict):
+        raise SystemExit(f"Expected Note Plan JSON object: {args.plan_file}")
+    plan_sha256 = hashlib.sha256(raw_plan).hexdigest()
     try:
         require_artifact_output_language(note_plan, "Note Plan", output_language)
     except ValueError as exc:
@@ -1034,13 +1093,22 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    for report, field, value, name in (
-        (lint, "note_plan_sha256", args.plan_file, "Final Note Lint Note Plan"),
-        (grounding, "note_plan_sha256", args.plan_file, "Grounding Lint Note Plan"),
-        (grounding, "source_manifest_sha256", args.source_manifest, "Grounding Lint Source Manifest"),
-        (grounding, "figure_decisions_sha256", args.figure_decisions, "Grounding Lint Figure/Table Decisions"),
+    for report, field, current_sha256, name in (
+        (lint, "note_plan_sha256", plan_sha256, "Final Note Lint Note Plan"),
+        (grounding, "note_plan_sha256", plan_sha256, "Grounding Lint Note Plan"),
+        (
+            grounding,
+            "source_manifest_sha256",
+            json_input_sha256(args.source_manifest),
+            "Grounding Lint Source Manifest",
+        ),
+        (
+            grounding,
+            "figure_decisions_sha256",
+            json_input_sha256(args.figure_decisions),
+            "Grounding Lint Figure/Table Decisions",
+        ),
     ):
-        current_sha256 = json_input_sha256(value)
         if not current_sha256 or report.get(field) != current_sha256:
             raise SystemExit(f"{name} SHA-256 does not match current input; rerun lint.")
     figure_issues = [
@@ -1057,13 +1125,16 @@ def main() -> None:
     try:
         (
             note_text, note_sha256, quality_review, quality_id, quality_state_path,
-        ) = read_quality_inputs(args, output_language, lint_note_sha256=lint_note_sha256)
+        ) = read_quality_inputs(
+            args,
+            output_language,
+            lint_note_sha256=lint_note_sha256,
+            plan=note_plan,
+            plan_sha256=plan_sha256,
+        )
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     require_reference_hygiene(note_text, "before save")
-    tag_issue = domain_tag_issue(note_text, domain)
-    if tag_issue:
-        raise SystemExit(tag_issue)
     try:
         state = load_quality_state(quality_state_path)
         require_recorded_pass(state, quality_review, quality_id, language=output_language)
@@ -1076,31 +1147,66 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     require_resolvable_links(note_text, output_language, output_mode, root_path, config)
+    if args.output and output_mode == "obsidian" and args.domain.strip():
+        try:
+            planned_target = resolve_obsidian_note_path(
+                config, title=title, subdir=args.domain.strip(), filename=args.filename
+            )
+        except RuntimeError:
+            planned_target = None
+        if planned_target is not None:
+            require_safe_status_output(args, planned_target)
 
     with archive_lock(root_path) if output_mode == "obsidian" else nullcontext():
-        if pdf_path and file_sha256(pdf_path) != source_manifest["source_sha256"]:
-            raise SystemExit("Source Manifest PDF changed before save.")
-        overwrote_existing_note = bool(approved_existing_note_sha256)
+        pdf_digests = {}
+        pdf_identities = {}
+        prepare_pdf_identity(
+            args, source_manifest, pdf_digests=pdf_digests, pdf_identities=pdf_identities
+        )
+        admission = "workspace"
+        domain_routing_skipped = False
+        approved_existing_note_sha256 = ""
         if output_mode == "obsidian":
-            rechecked_target, _, _, _, rechecked_existing_sha256 = resolve_obsidian_save_target(
+            (
+                target_path,
+                resolved_subdir,
+                admission,
+                domain_routing_skipped,
+                approved_existing_note_sha256,
+            ) = resolve_obsidian_save_target(
                 args,
                 config,
                 root_path,
                 title=title,
-                source_sha256=str(source_manifest["source_sha256"]),
+                source_sha256=source_sha256,
+                output_language=output_language,
+                pdf_digests=pdf_digests,
+                pdf_identities=pdf_identities,
+            )
+        else:
+            resolved_subdir = choose_domain(
+                args,
+                config,
+                source_sha256=source_sha256,
                 output_language=output_language,
             )
-            if (
-                rechecked_target.resolve() != target_path.resolve()
-                or rechecked_existing_sha256 != approved_existing_note_sha256
-            ):
-                block_directory_conflict(
-                    args,
-                    conflict_code="save_target_changed",
-                    target_directories=[target_path.parent, rechecked_target.parent],
-                    source_sha256=str(source_manifest["source_sha256"]),
-                    output_language=output_language,
-                )
+            target_path = resolve_obsidian_note_path(
+                config,
+                title=title,
+                subdir=resolved_subdir,
+                filename=args.filename,
+            )
+            require_safe_status_output(args, target_path)
+            args.admitted_asset_subdir = args.asset_subdir
+
+        domain = resolved_subdir or saved_domain(config, target_path)
+        new_domain = {"new_domain": getattr(args, "new_domain", False)}
+        if new_domain["new_domain"]:
+            new_domain["new_domain_reason"] = args.new_domain_reason.strip()
+        tag_issue = domain_tag_issue(note_text, domain)
+        if tag_issue:
+            raise SystemExit(tag_issue)
+        overwrote_existing_note = bool(approved_existing_note_sha256)
 
         asset_subdir = args.admitted_asset_subdir if output_mode == 'obsidian' else args.asset_subdir
         asset_dir = resolve_note_asset_dir(target_path, asset_subdir)

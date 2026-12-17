@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right, insort
+from functools import lru_cache
 import hashlib
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from time import perf_counter
@@ -16,6 +19,7 @@ from glossary_common import (
     elapsed_ms,
     emit,
     load_json_file,
+    re_ignorecase_key,
     validate_authorized_selection,
     writer_mappings_sha256,
 )
@@ -49,6 +53,21 @@ def parser() -> argparse.ArgumentParser:
     return command
 
 
+_LIST_MARKER_RE = re.compile(r"(?:[*+-]|\d{1,9}[.)])(?:[ \t]+|$)")
+_FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})")
+_FENCE_CLOSE_RE = re.compile(r"(`+|~+)[ \t]*")
+_FRONTMATTER_OPEN_RE = re.compile(r"---[ \t]*")
+_FRONTMATTER_CLOSE_RE = re.compile(r"(?:---|\.\.\.)[ \t]*")
+_REF_UNESCAPE_RE = re.compile(r"\\(.)")
+_ATX_HEADING_RE = re.compile(r"#{1,6}(?:[ \t]+|$)")
+_SETEXT_UNDERLINE_RE = re.compile(r"(?:=+|-+)[ \t]*")
+_HTML_TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9:-]*")
+_WIKI_LINK_RE = re.compile(r"\[\[([^\]\r\n]*)\]\]")
+_RAW_HTML_TAG_RE = re.compile(r"<[^>\r\n]+>")
+_URL_RE = re.compile(r"https?://[^\s<>\]\)]+")
+
+
+@lru_cache(maxsize=512)
 def term_pattern(form: str) -> re.Pattern[str]:
     escaped = re.escape(form)
     if form.isascii():
@@ -62,23 +81,17 @@ def _line_end(text: str, start: int) -> int:
 
 
 def _offset_in_spans(offset: int, spans: list[tuple[int, int]]) -> bool:
-    for start, end in spans:
-        if offset < start:
-            return False
-        if offset < end:
-            return True
-    return False
+    index = bisect_right(spans, (offset, sys.maxsize)) - 1
+    return index >= 0 and offset < spans[index][1]
 
 
 def _list_content_start(content: str) -> int:
     position = 0
     while True:
-        marker = re.match(
-            r"(?:[*+-]|\d{1,9}[.)])(?:[ \t]+|$)", content[position:]
-        )
+        marker = _LIST_MARKER_RE.match(content, position)
         if marker is None:
             return position
-        position += marker.end()
+        position = marker.end()
 
 
 def _fenced_code_spans(text: str) -> list[tuple[int, int]]:
@@ -95,13 +108,13 @@ def _fenced_code_spans(text: str) -> list[tuple[int, int]]:
             content_start, quote_depth = line_content
             content = text[content_start:content_end]
         if opener is None:
-            list_content = content[_list_content_start(content) :]
-            match = re.match(r"(`{3,}|~{3,})", list_content)
+            list_start = _list_content_start(content)
+            match = _FENCE_OPEN_RE.match(content, list_start)
             if match:
                 marker = match.group(1)
                 opener = (marker[0], len(marker), offset, quote_depth)
         else:
-            closer = re.fullmatch(r"(`+|~+)[ \t]*", content)
+            closer = _FENCE_CLOSE_RE.fullmatch(content)
             if (
                 closer
                 and closer.group(1)[0] == opener[0]
@@ -118,11 +131,11 @@ def _fenced_code_spans(text: str) -> list[tuple[int, int]]:
 
 def _frontmatter_span(text: str) -> tuple[int, int] | None:
     lines = text.splitlines(keepends=True)
-    if not lines or not re.fullmatch(r"---[ \t]*", lines[0].rstrip("\r\n")):
+    if not lines or not _FRONTMATTER_OPEN_RE.fullmatch(lines[0].rstrip("\r\n")):
         return None
     offset = len(lines[0])
     for line in lines[1:]:
-        if re.fullmatch(r"(?:---|\.\.\.)[ \t]*", line.rstrip("\r\n")):
+        if _FRONTMATTER_CLOSE_RE.fullmatch(line.rstrip("\r\n")):
             return 0, offset + len(line)
         offset += len(line)
     return 0, len(text)
@@ -235,7 +248,7 @@ def _scan_markdown_label(text: str, start: int) -> tuple[str, int] | None:
 
 
 def _reference_label_key(label: str) -> str:
-    unescaped = re.sub(r"\\(.)", r"\1", label)
+    unescaped = _REF_UNESCAPE_RE.sub(r"\1", label)
     return " ".join(unescaped.split()).casefold()
 
 
@@ -384,8 +397,8 @@ def _heading_spans(
         if line_content is not None and not _offset_in_spans(offset, protected):
             content_start, quote_depth = line_content
             content = text[content_start:line_end].rstrip("\r\n")
-            heading = content[_list_content_start(content) :]
-            if re.match(r"#{1,6}(?:[ \t]+|$)", heading):
+            heading_start = _list_content_start(content)
+            if _ATX_HEADING_RE.match(content, heading_start):
                 spans.append((offset, line_end))
             elif content.strip() and line_end < len(text):
                 underline_end = _line_end(text, line_end)
@@ -398,7 +411,7 @@ def _heading_spans(
                 ):
                     underline_start, _ = underline_content
                     underline = text[underline_start:underline_end].rstrip("\r\n")
-                    if re.fullmatch(r"(?:=+|-+)[ \t]*", underline):
+                    if _SETEXT_UNDERLINE_RE.fullmatch(underline):
                         spans.append((offset, underline_end))
         offset = line_end
     return spans
@@ -548,11 +561,11 @@ def _scan_html_tag(
     closing = position < len(text) and text[position] == "/"
     if closing:
         position += 1
-    name_match = re.match(r"[A-Za-z][A-Za-z0-9:-]*", text[position:])
+    name_match = _HTML_TAG_NAME_RE.match(text, position)
     if name_match is None:
         return None
     name = name_match.group(0).casefold()
-    position += name_match.end()
+    position = name_match.end()
     if position < len(text) and not (
         text[position].isspace() or text[position] in "/>"
     ):
@@ -640,7 +653,7 @@ def _wiki_link_context(
 ) -> tuple[list[tuple[int, int]], set[str]]:
     spans: list[tuple[int, int]] = []
     targets: set[str] = set()
-    for match in re.finditer(r"\[\[([^\]\r\n]*)\]\]", text):
+    for match in _WIKI_LINK_RE.finditer(text):
         if _offset_in_spans(match.start(), protected):
             continue
         spans.append(match.span())
@@ -682,6 +695,8 @@ def _protected_context(
     spans = _merge_spans([*spans, *inline_code])
 
     def protect(new_spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not new_spans:
+            return spans
         others.extend(new_spans)
         return _merge_spans([*spans, *new_spans])
 
@@ -696,13 +711,13 @@ def _protected_context(
     spans = protect(_heading_spans(text, spans))
     html_tags = [
         match.span()
-        for match in re.finditer(r"<[^>\r\n]+>", text)
+        for match in _RAW_HTML_TAG_RE.finditer(text)
         if not _offset_in_spans(match.start(), spans)
     ]
     spans = protect(html_tags)
     urls = [
         match.span()
-        for match in re.finditer(r"https?://[^\s<>\]\)]+", text)
+        for match in _URL_RE.finditer(text)
         if not _offset_in_spans(match.start(), spans)
     ]
     spans = protect(urls)
@@ -716,12 +731,13 @@ def _protected_context(
     )
     if references:
         spans = protect([(references.start(), len(text))])
+    merged_others = _merge_spans(others)
     linkable_code = [
         (start, end, _code_span_content(text, start, end))
         for start, end in inline_code
-        if not _overlaps(start, end, others)
+        if not _overlaps(start, end, merged_others)
     ]
-    return _merge_spans(spans), targets, linkable_code
+    return spans, targets, linkable_code
 
 
 def protected_spans(text: str) -> list[tuple[int, int]]:
@@ -736,8 +752,37 @@ def _code_matches(
     return [item for item in linkable_code if pattern.fullmatch(item[2])]
 
 
+def _first_code_match(
+    form: str,
+    form_key: str,
+    code_by_key: dict[str, list[tuple[int, int, str]]],
+    planned_spans: list[tuple[int, int]],
+) -> tuple[int, int, str] | None:
+    bucket = code_by_key.get(form_key)
+    if not bucket:
+        return None
+    form_is_ascii = form.isascii()
+    pattern: re.Pattern[str] | None = None
+    for item in bucket:
+        if not (form_is_ascii and item[2].isascii()):
+            if pattern is None:
+                pattern = re.compile(re.escape(form), re.IGNORECASE)
+            if not pattern.fullmatch(item[2]):
+                continue
+        if not _overlaps(item[0], item[1], planned_spans):
+            return item
+    return None
+
+
 def _overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start < protected_end and end > protected_start for protected_start, protected_end in spans)
+    if not spans:
+        return False
+    index = bisect_right(spans, (start, sys.maxsize))
+    if index > 0 and start < spans[index - 1][1] and end > spans[index - 1][0]:
+        return True
+    if index < len(spans) and end > spans[index][0] and start < spans[index][1]:
+        return True
+    return False
 
 
 def _normalized_mappings(mappings: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -801,8 +846,13 @@ def link_article_terms(
     had_bom = original.startswith(b"\xef\xbb\xbf")
     text = original[3 if had_bom else 0 :].decode("utf-8")
     protected, targets, linkable_code = _protected_context(text)
+    code_by_key: dict[str, list[tuple[int, int, str]]] = {}
+    for item in linkable_code:
+        code_by_key.setdefault(re_ignorecase_key(item[2]), []).append(item)
+    folded_text = re_ignorecase_key(text)
     normalized = _normalized_mappings(mappings)
     planned: list[tuple[int, int, str]] = []
+    planned_spans: list[tuple[int, int]] = []
     planned_targets: set[str] = set()
     statuses: dict[int, str] = {}
 
@@ -821,24 +871,23 @@ def link_article_terms(
         matched = None
         for form in sorted(mapping["forms"], key=len, reverse=True):
             # Prose matches and inline code that is exactly this form compete in document order.
-            candidates = sorted(
-                [
-                    *(
-                        (found.start(), found.end(), found.group(0))
-                        for found in term_pattern(form).finditer(text)
-                        if not _overlaps(found.start(), found.end(), protected)
-                    ),
-                    *_code_matches(form, linkable_code),
-                ]
-            )
-            matched = next(
-                (
-                    candidate
-                    for candidate in candidates
-                    if not _overlaps(candidate[0], candidate[1], [(start, end) for start, end, _ in planned])
-                ),
-                None,
-            )
+            form_key = re_ignorecase_key(form)
+            code_match = _first_code_match(form, form_key, code_by_key, planned_spans)
+            prose_match: tuple[int, int, str] | None = None
+            if form_key in folded_text:
+                code_limit = code_match[0] if code_match is not None else len(text) + 1
+                for found in term_pattern(form).finditer(text):
+                    match_start = found.start()
+                    if match_start >= code_limit:
+                        break
+                    match_end = found.end()
+                    if _overlaps(match_start, match_end, protected):
+                        continue
+                    if _overlaps(match_start, match_end, planned_spans):
+                        continue
+                    prose_match = (match_start, match_end, found.group(0))
+                    break
+            matched = prose_match if prose_match is not None else code_match
             if matched is not None:
                 break
         if matched is None:
@@ -847,6 +896,7 @@ def link_article_terms(
         start, end, surface = matched
         replacement = f"[[{link_stem}]]" if surface == link_stem else f"[[{link_stem}|{surface}]]"
         planned.append((start, end, replacement))
+        insort(planned_spans, (start, end))
         planned_targets.add(target_key)
         statuses[index] = "linked"
 
