@@ -2066,7 +2066,10 @@ def _load_persisted_caption_anchors(
 ) -> dict[int, list[dict]] | None:
     if not source_manifest_arg or not expected_sha256:
         return None
-    manifest = maybe_load_json_record(source_manifest_arg)
+    try:
+        manifest = maybe_load_json_record(source_manifest_arg)
+    except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return None
     if not isinstance(manifest, dict):
         return None
     manifest_sha256 = normalize_whitespace(str(manifest.get("source_sha256", "")))
@@ -2113,10 +2116,7 @@ def main() -> None:
         page_limit = min(total_pages, args.max_pages)
         caption_anchors = None
         if args.source_manifest:
-            expected_sha256 = (
-                normalize_whitespace(str(record.get("source_sha256", "")))
-                or file_sha256(resolved_pdf_path)
-            )
+            expected_sha256 = file_sha256(resolved_pdf_path)
             caption_anchors = _load_persisted_caption_anchors(
                 args.source_manifest,
                 expected_sha256=expected_sha256,

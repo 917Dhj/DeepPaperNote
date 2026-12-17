@@ -105,7 +105,15 @@ def _papers(vault: Path, papers_dir: str, language: str) -> list[dict]:
     memory_dir, memory_name = str(memory.parent), memory.name
     groups: dict[tuple[Path, str], list[dict]] = {}
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if not name.startswith(".") and name != "images")
+        is_paper_dir = any(
+            (not name.startswith(".") and name.endswith(".md")) or name == ".deeppapernote.json"
+            for name in filenames
+        )
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if not name.startswith(".") and not (is_paper_dir and name == "images")
+        )
         parent = Path(dirpath)
         for filename in sorted(filenames):
             if filename.startswith(".") or not filename.endswith(".md"):

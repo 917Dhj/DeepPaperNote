@@ -1871,6 +1871,10 @@ def test_extract_pdf_assets_reuses_persisted_caption_anchors_when_provenance_mat
         "empty_sha256",
         "mismatched_total_pages",
         "corrupt_caption_anchors",
+        "invalid_json",
+        "non_object_json",
+        "unhashable_kind",
+        "overflow_bbox",
     ],
 )
 def test_extract_pdf_assets_falls_back_on_missing_or_mismatched_source_manifest(
@@ -1898,16 +1902,25 @@ def test_extract_pdf_assets_falls_back_on_missing_or_mismatched_source_manifest(
             ],
         )
         extract_source_text.main()
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if mutation == "mismatched_sha256":
-            manifest["source_sha256"] = "0" * 64
-        elif mutation == "empty_sha256":
-            manifest["source_sha256"] = ""
-        elif mutation == "mismatched_total_pages":
-            manifest["pdf"]["total_pages"] = 99
-        elif mutation == "corrupt_caption_anchors":
-            manifest["caption_anchors"] = {"schema_version": 999, "by_page": {}}
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        if mutation == "invalid_json":
+            manifest_path.write_text("{corrupt json", encoding="utf-8")
+        elif mutation == "non_object_json":
+            manifest_path.write_text("[]", encoding="utf-8")
+        else:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if mutation == "mismatched_sha256":
+                manifest["source_sha256"] = "0" * 64
+            elif mutation == "empty_sha256":
+                manifest["source_sha256"] = ""
+            elif mutation == "mismatched_total_pages":
+                manifest["pdf"]["total_pages"] = 99
+            elif mutation == "corrupt_caption_anchors":
+                manifest["caption_anchors"] = {"schema_version": 999, "by_page": {}}
+            elif mutation == "unhashable_kind":
+                manifest["caption_anchors"]["by_page"]["1"][0]["kind"] = ["figure"]
+            elif mutation == "overflow_bbox":
+                manifest["caption_anchors"]["by_page"]["1"][0]["bbox"] = [0, 0, 10, 10**400]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     fallback_calls = 0
     real_select = extract_pdf_assets.select_caption_blocks
@@ -1939,6 +1952,72 @@ def test_extract_pdf_assets_falls_back_on_missing_or_mismatched_source_manifest(
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert fallback_calls == 1
     assert [asset["label"] for asset in payload["figure_assets"]] == ["Figure 1"]
+
+
+def test_extract_pdf_assets_falls_back_when_pdf_bytes_change_with_stale_record_sha256(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import extract_pdf_assets
+    import extract_source_text
+
+    pdf_path = tmp_path / "paper.pdf"
+    write_captioned_figure_pdf(pdf_path)
+    fetch_path = tmp_path / "fetch.json"
+    write_fetch_input(fetch_path, pdf_path, title="Stale Record SHA256")
+
+    manifest_path = tmp_path / "paper_source_manifest.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_source_text.py",
+            "--input",
+            str(fetch_path),
+            "--output",
+            str(manifest_path),
+        ],
+    )
+    extract_source_text.main()
+
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=600.0, height=800.0)
+        page.draw_rect(fitz.Rect(80.0, 100.0, 520.0, 320.0), fill=(0.2, 0.5, 0.7))
+        page.insert_text((80.0, 340.0), "Figure 2. Replaced PDF with same page count.", fontsize=10)
+        doc.save(pdf_path)
+    finally:
+        doc.close()
+
+    fallback_calls = 0
+    real_select = extract_pdf_assets.select_caption_blocks
+
+    def counting_select(opened_doc):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return real_select(opened_doc)
+
+    monkeypatch.setattr(extract_pdf_assets, "select_caption_blocks", counting_select)
+    output_path = tmp_path / "assets.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_pdf_assets.py",
+            "--input",
+            str(fetch_path),
+            "--source-manifest",
+            str(manifest_path),
+            "--output",
+            str(output_path),
+            "--assets-dir",
+            str(tmp_path / "assets"),
+        ],
+    )
+    extract_pdf_assets.main()
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert fallback_calls == 1
+    assert [asset["label"] for asset in payload["figure_assets"]] == ["Figure 2"]
 
 
 @pytest.mark.parametrize("disable_attr", ["Image", "ImageDraw"])

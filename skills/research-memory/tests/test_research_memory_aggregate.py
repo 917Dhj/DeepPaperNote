@@ -198,6 +198,30 @@ def test_papers_walk_prunes_hidden_dirs_and_images_subdirs(
         assert not any(part.startswith(".") or part == "images" for part in parts)
 
 
+def test_aggregate_keeps_category_directory_named_images_while_pruning_paper_images(
+    tmp_path: Path,
+) -> None:
+    library = tmp_path / "vault"
+    paper_note = library / "Papers" / "images" / "Vision_Paper" / "Vision_Paper.zh-CN.md"
+    paper_note.parent.mkdir(parents=True, exist_ok=True)
+    paper_note.write_text(
+        "---\ntags: [papers/images]\nread_date: 2026-10-20\n---\n\n# Vision Paper\n",
+        encoding="utf-8",
+    )
+    asset_note = (
+        library / "Papers" / "images" / "Vision_Paper" / "images" / "FigureNote.zh-CN.md"
+    )
+    asset_note.parent.mkdir(parents=True, exist_ok=True)
+    asset_note.write_text(
+        "---\ntags: [papers/images]\n---\n\n# Asset Should Skip\n",
+        encoding="utf-8",
+    )
+
+    result = run(library)
+    targets = {paper["target"] for paper in result["papers"]}
+    assert targets == {"Vision_Paper.zh-CN"}
+
+
 def test_split_frontmatter_crlf_lf_and_edge_case_parity() -> None:
     lf = "---\ntags: [papers/AI]\nread_date: 2026-10-20\n---\n\n# Title\nBody line.\n"
     crlf = lf.replace("\n", "\r\n")

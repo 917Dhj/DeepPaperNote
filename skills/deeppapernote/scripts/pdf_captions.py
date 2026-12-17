@@ -444,7 +444,10 @@ def _parse_bbox4(value: Any) -> tuple[float, float, float, float] | None:
     for item in value:
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             return None
-        coord = float(item)
+        try:
+            coord = float(item)
+        except OverflowError:
+            return None
         if not math.isfinite(coord):
             return None
         coords.append(coord)
@@ -497,6 +500,7 @@ def deserialize_caption_blocks(
             if (
                 not isinstance(label, str)
                 or not label.strip()
+                or not isinstance(kind, str)
                 or kind not in _VALID_CAPTION_KINDS
                 or not isinstance(line_text, str)
                 or isinstance(strength, bool)

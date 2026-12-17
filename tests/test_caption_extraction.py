@@ -587,6 +587,36 @@ def test_serialize_and_deserialize_caption_blocks_round_trip() -> None:
                 ]
             },
         },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": ["figure"],
+                        "bbox": [0, 0, 10, 10],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": "figure",
+                        "bbox": [0, 0, 10, 10**400],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
     ],
 )
 def test_deserialize_caption_blocks_rejects_malformed_payloads(bad_payload: object) -> None:
