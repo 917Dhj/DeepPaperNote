@@ -341,8 +341,14 @@ def caption_keywords(caption: str, *, limit: int = 5) -> list[str]:
     return picked
 
 
-def match_snippet(page_text: str, needle: str, *, radius: int = 90) -> str:
-    lower = page_text.lower()
+def match_snippet(
+    page_text: str,
+    needle: str,
+    *,
+    radius: int = 90,
+    page_lower: str | None = None,
+) -> str:
+    lower = page_text.lower() if page_lower is None else page_lower
     idx = lower.find(needle.lower())
     if idx < 0:
         return ""
@@ -451,10 +457,15 @@ def attach_candidate_images(
         fig_count = int(page.get("figure_count", 0) or 0)
         if img_count > 0 or fig_count > 0:
             has_visual.add(pn)
-    pages_with_images = [
-        page for page in page_assets
-        if isinstance(page, dict) and int(page.get("page_number", 0) or 0) in has_visual
-    ]
+    prepared_pages: list[tuple[int, str, str, dict]] = []
+    for page in page_assets:
+        if not isinstance(page, dict):
+            continue
+        page_number = int(page.get("page_number", 0) or 0)
+        if page_number not in has_visual:
+            continue
+        page_text = normalize_whitespace(str(page.get("page_text", "")))
+        prepared_pages.append((page_number, page_text, page_text.lower(), page))
 
     for index, item in enumerate(items):
         item_id = str(item.get("id", ""))
@@ -466,10 +477,7 @@ def attach_candidate_images(
         variants = label_variants(item_id)
         keywords = caption_keywords(str(item.get("caption", "")))
         candidates: list[dict] = []
-        for page in pages_with_images:
-            page_number = int(page.get("page_number", 0) or 0)
-            page_text = normalize_whitespace(str(page.get("page_text", "")))
-            lower = page_text.lower()
+        for page_number, page_text, lower, page in prepared_pages:
             score = 0
             matched_terms: list[str] = []
             snippets: list[str] = []
@@ -478,7 +486,7 @@ def attach_candidate_images(
                 if variant and variant in lower:
                     score += 5
                     matched_terms.append(variant)
-                    snippet = match_snippet(page_text, variant)
+                    snippet = match_snippet(page_text, variant, page_lower=lower)
                     if snippet:
                         snippets.append(snippet)
                     break
@@ -488,7 +496,7 @@ def attach_candidate_images(
                 if keyword in lower:
                     keyword_hits += 1
                     matched_terms.append(keyword)
-                    snippet = match_snippet(page_text, keyword)
+                    snippet = match_snippet(page_text, keyword, page_lower=lower)
                     if snippet:
                         snippets.append(snippet)
             score += min(keyword_hits, 3)

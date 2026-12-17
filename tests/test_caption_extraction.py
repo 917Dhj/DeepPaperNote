@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 from _pdf_text import caption_label_key, extract_caption_lines, normalize_caption_label
-from pdf_captions import caption_item, find_caption_blocks
+from pdf_captions import (
+    caption_item,
+    deserialize_caption_blocks,
+    find_caption_blocks,
+    select_caption_blocks,
+    serialize_caption_blocks,
+)
 from plan_figure_table_decisions import matched_figure_asset
 from plan_figures import _match_figure_asset, classify_caption_kind
 from test_extract_pdf_assets_quality import EXTRACT_PDF_ASSETS_SCRIPT, write_fetch_input
@@ -485,3 +491,200 @@ def test_cjk_caption_crop_reaches_visual_review(tmp_path: Path, line: str, sourc
     doc.save(pdf_path)
     run = run_preparation(pdf_path, tmp_path / "run", dict(os.environ))
     assert run["decisions"] == {source_id: "review_pending"}
+
+
+def test_serialize_and_deserialize_caption_blocks_round_trip() -> None:
+    doc = reference_before_caption_pages()
+    try:
+        blocks = select_caption_blocks(doc)
+        serialized = serialize_caption_blocks(blocks)
+        assert serialized["schema_version"] == 1
+        assert list(serialized["by_page"].keys()) == ["2"]
+
+        raw_json = json.loads(json.dumps(serialized))
+        restored = deserialize_caption_blocks(raw_json, total_pages=len(doc))
+        assert restored == blocks
+        anchor = restored[2][0]
+        assert isinstance(anchor["bbox"], tuple) and len(anchor["bbox"]) == 4
+        assert isinstance(anchor["label_bbox"], tuple) and len(anchor["label_bbox"]) == 4
+        assert restored[1] == []
+    finally:
+        doc.close()
+
+    empty_payload = serialize_caption_blocks({1: [], 2: []})
+    assert empty_payload == {"schema_version": 1, "by_page": {}}
+    assert deserialize_caption_blocks(empty_payload, total_pages=2) == {1: [], 2: []}
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        None,
+        [],
+        {"schema_version": 2, "by_page": {}},
+        {"schema_version": True, "by_page": {}},
+        {"schema_version": 1, "by_page": []},
+        {"schema_version": 1, "by_page": {"0": []}},
+        {"schema_version": 1, "by_page": {"3": []}},
+        {"schema_version": 1, "by_page": {"abc": []}},
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": "chart",
+                        "bbox": [0, 0, 10, 10],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": "figure",
+                        "bbox": [0, 0, 10],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": "figure",
+                        "bbox": [0, 0, 10, float("nan")],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": "figure",
+                        "bbox": [0, 0, 10, 10],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": True,
+                    }
+                ]
+            },
+        },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": ["figure"],
+                        "bbox": [0, 0, 10, 10],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
+        {
+            "schema_version": 1,
+            "by_page": {
+                "1": [
+                    {
+                        "label": "Figure 1",
+                        "kind": "figure",
+                        "bbox": [0, 0, 10, 10**400],
+                        "label_bbox": [0, 0, 10, 10],
+                        "line_text": "Figure 1",
+                        "strength": 3,
+                    }
+                ]
+            },
+        },
+    ],
+)
+def test_deserialize_caption_blocks_rejects_malformed_payloads(bad_payload: object) -> None:
+    assert deserialize_caption_blocks(bad_payload, total_pages=2) is None
+
+
+def test_caption_anchors_preserve_full_doc_disambiguation_beyond_max_pages(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import extract_pdf_assets
+
+    doc = reference_before_caption_pages()
+    pdf_path = tmp_path / "paper.pdf"
+    try:
+        doc.save(pdf_path)
+    finally:
+        doc.close()
+
+    fetch_path = tmp_path / "fetch.json"
+    write_fetch_input(fetch_path, pdf_path, title="Disambiguation Paper")
+    manifest_path = tmp_path / "paper_source_manifest.json"
+    manifest = run_extract_source(fetch_path, manifest_path, "--max-pages", "1")
+
+    assert manifest["captions"]["figures"] == []
+    assert list(manifest["caption_anchors"]["by_page"].keys()) == ["2"]
+
+    standalone_output = tmp_path / "standalone_assets.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(EXTRACT_PDF_ASSETS_SCRIPT),
+            "--input",
+            str(fetch_path),
+            "--output",
+            str(standalone_output),
+            "--assets-dir",
+            str(tmp_path / "standalone_assets"),
+            "--max-pages",
+            "1",
+        ],
+        check=True,
+    )
+    standalone_assets = json.loads(standalone_output.read_text(encoding="utf-8"))["figure_assets"]
+
+    def fail_if_rescanned(_doc):
+        raise AssertionError("extract_pdf_assets should reuse persisted caption_anchors")
+
+    reused_output = tmp_path / "reused_assets.json"
+    monkeypatch.setattr(extract_pdf_assets, "select_caption_blocks", fail_if_rescanned)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_pdf_assets.py",
+            "--input",
+            str(fetch_path),
+            "--source-manifest",
+            str(manifest_path),
+            "--output",
+            str(reused_output),
+            "--assets-dir",
+            str(tmp_path / "reused_assets"),
+            "--max-pages",
+            "1",
+        ],
+    )
+    extract_pdf_assets.main()
+    reused_assets = json.loads(reused_output.read_text(encoding="utf-8"))["figure_assets"]
+
+    assert standalone_assets == []
+    assert reused_assets == standalone_assets

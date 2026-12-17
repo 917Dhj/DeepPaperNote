@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import scan_library
 from organize_helpers import PAPERS, snapshot, write
 
 
@@ -99,3 +100,58 @@ def test_notes_in_a_nested_folder_count_for_the_paper(run, library):
     assert paper["papers_tags"] == ["papers/benchmark"]
     assert paper["title"] == "SWE-bench"
     assert paper["pdf_only"] is False
+
+
+def test_scan_single_pass_frontmatter_tags_title_and_images_walk(run, library):
+    folder = library / PAPERS / "Benchmark/FlowPaper"
+    note = folder / "FlowPaper.zh-CN.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    # BOM + CRLF + flow-list tags with leading '#' + explicit frontmatter title.
+    note.write_bytes(
+        (
+            "\ufeff---\r\n"
+            'title: "Frontmatter Title"\r\n'
+            "tags: [#papers/Benchmark, #eval, topic]\r\n"
+            "---\r\n\r\n"
+            "# H1 Fallback Title\r\n\r\n"
+            "### Abstract  \r\n\r\n"
+            "![[images/fig1.png]] First abstract sentence.\r\n\r\n"
+            "## Method\r\n\r\nBody text.\r\n"
+        ).encode("utf-8")
+    )
+    img_sub = folder / "images/sub"
+    img_sub.mkdir(parents=True, exist_ok=True)
+    (img_sub / "fig1.png").write_bytes(b"png")
+    write(img_sub / "gallery.md", "# gallery\n")
+
+    payload = scan(run, library)
+    paper = by_id(payload)["Benchmark/FlowPaper"]
+    assert paper["title"] == "Frontmatter Title"
+    assert paper["tag_status"] == "ok"
+    assert paper["papers_tags"] == ["papers/Benchmark"]
+    assert paper["excerpt"] == "First abstract sentence."
+    assert paper["has_sidecar"] is False
+    anomalies = {(item["kind"], item["path"]) for item in payload["anomalies"]}
+    assert ("images_index", "Benchmark/FlowPaper/images/sub/gallery.md") in anomalies
+
+
+def test_excerpt_parity_edge_cases():
+    # Abstract with image embeds stripped.
+    assert scan_library.excerpt(
+        "# Title\n\n## 摘要\n\n![[a.png]] Hello ![alt](b.png) world.\n\n## 正文\n\nIgnored.\n"
+    ) == "Hello world."
+    # Case-insensitive English abstract at H3 with trailing spaces.
+    assert scan_library.excerpt("# Title\n\n### ABSTRACT \t\n\nEnglish summary.\n") == "English summary."
+    # Empty abstract followed by another heading stays empty (matches split behavior).
+    assert scan_library.excerpt("# Title\n\n## 摘要\n## 正文\n\nLater body.\n") == ""
+    # Abstract heading at EOF without newline falls back to body after H1.
+    assert scan_library.excerpt("# Title\n\nIntro paragraph.\n\n## 摘要") == "Intro paragraph."
+    # No abstract heading collects body after H1 across sections and truncates to EXCERPT_CHARS.
+    long_chunk = "word " * 120
+    result = scan_library.excerpt(f"# Title\n\n{long_chunk}\n\n## Sec 2\n\nMore text.\n")
+    assert len(result) == scan_library.EXCERPT_CHARS
+    assert result.startswith("word word")
+    # No headings at all uses entire body.
+    assert scan_library.excerpt("Plain body without headings.\n") == "Plain body without headings."
+    # Only text before H1 with nothing after H1 falls back to pre-H1 text.
+    assert scan_library.excerpt("Pre-heading intro.\n# Title") == "Pre-heading intro."

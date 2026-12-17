@@ -378,6 +378,22 @@ def build_appendix_evidence(
     return evidence
 
 
+_SENTENCE_TERMINATORS = (".", "!", "?", "。", "！", "？")
+
+
+def _combine_sentence_lists(parts: list[list[str]]) -> list[str]:
+    combined: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if combined and not combined[-1].endswith(_SENTENCE_TERMINATORS):
+            combined[-1] = f"{combined[-1]} {part[0]}"
+            combined.extend(part[1:])
+        else:
+            combined.extend(part)
+    return combined
+
+
 def text_chunks(
     text: str,
     *,
@@ -388,12 +404,13 @@ def text_chunks(
     max_chunks: int = 12,
     sentences_per_chunk: int = 2,
     max_chars: int = 520,
+    sentences: list[str] | None = None,
 ) -> list[dict]:
-    sentences = split_sentences(text)
+    sentence_list = split_sentences(text) if sentences is None else sentences
     chunks: list[dict] = []
     seen = set()
-    for idx in range(0, len(sentences), sentences_per_chunk):
-        group = sentences[idx : idx + sentences_per_chunk]
+    for idx in range(0, len(sentence_list), sentences_per_chunk):
+        group = sentence_list[idx : idx + sentences_per_chunk]
         if not group:
             continue
         chunk = normalize_whitespace(" ".join(group))
@@ -460,12 +477,14 @@ def candidate_map(
     data_text: str,
     section_sources: dict[str, str],
     max_chunks_per_section: int,
+    section_sentences: dict[str, list[str]] | None = None,
 ) -> dict[str, list[dict]]:
     combined_general = " ".join(
         part
         for part in [abstract, intro_text, method_text, experiment_text, conclusion_text]
         if part
     )
+    pre_split = section_sentences or {}
     return {
         "abstract": text_chunks(
             abstract,
@@ -473,6 +492,7 @@ def candidate_map(
             kind_hint="abstract",
             actual_source_section="abstract",
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("abstract"),
         ),
         "introduction": text_chunks(
             intro_text,
@@ -481,6 +501,7 @@ def candidate_map(
             actual_source_section=section_sources.get("introduction", "introduction"),
             is_abstract_fallback=section_sources.get("introduction") == "abstract",
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("introduction"),
         ),
         "method": text_chunks(
             method_text,
@@ -489,6 +510,7 @@ def candidate_map(
             actual_source_section=section_sources.get("method", "method"),
             is_abstract_fallback=section_sources.get("method") == "abstract",
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("method"),
         ),
         "experiment": text_chunks(
             experiment_text,
@@ -497,6 +519,7 @@ def candidate_map(
             actual_source_section=section_sources.get("experiment", "experiment"),
             is_abstract_fallback=section_sources.get("experiment") == "abstract",
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("experiment"),
         ),
         "conclusion": text_chunks(
             conclusion_text,
@@ -505,6 +528,7 @@ def candidate_map(
             actual_source_section=section_sources.get("conclusion", "conclusion"),
             is_abstract_fallback=section_sources.get("conclusion") == "abstract",
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("conclusion"),
         ),
         "data": text_chunks(
             data_text,
@@ -512,6 +536,7 @@ def candidate_map(
             kind_hint="data",
             actual_source_section=section_sources.get("data", "mixed"),
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("data"),
         ),
         "general": text_chunks(
             combined_general,
@@ -519,6 +544,7 @@ def candidate_map(
             kind_hint="general",
             actual_source_section="mixed",
             max_chunks=max_chunks_per_section,
+            sentences=pre_split.get("general"),
         ),
     }
 
@@ -573,7 +599,146 @@ def looks_like_math_candidate(text: str, kind_hint: str = "") -> bool:
     return True
 
 
-def extract_equation_candidates(*, full_text: str, method_text: str, experiment_text: str, conclusion_text: str, limit: int = 8) -> list[dict]:
+_COMPLEXITY_EQ_RE = re.compile(r"O\([^)]*\)")
+_OBJECTIVE_EQ_RE = re.compile(r"\bp\([^)]*\)\s*=\s*[^.]{1,120}")
+_METRIC_EQ_RE = re.compile(r"\b(?:L|Loss|Err|ELBO|FID|IS|NLL)[A-Za-z0-9_]*\s*=\s*[^.]{1,120}")
+_SCALING_LAW_EQ_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\s*=\s*\([^)]*\)\s*\^[^\s,.;]+")
+_COMPARISON_OP_RE = re.compile(r">=|<=|≤|≥|≈|≠")
+_COMPARISON_EQ_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9_{}()\\^\s]{0,60}\s*(?:>=|<=|≤|≥|≈|≠)\s*[A-Za-z][A-Za-z0-9_{}()\\^\s]{0,60}"
+)
+_GENERIC_EQ_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\s*=\s*[^.]{1,100}")
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    merged: list[tuple[int, int]] = []
+    cur_start, cur_end = spans[0]
+    for start, end in spans[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged.append((cur_start, cur_end))
+            cur_start, cur_end = start, end
+    merged.append((cur_start, cur_end))
+    return merged
+
+
+def _objective_eq_windows(text: str) -> list[tuple[int, int]]:
+    if "=" not in text or "p(" not in text:
+        return []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    pos = text.find("p(")
+    while pos != -1:
+        close = text.find(")", pos + 2)
+        if close != -1:
+            after = close + 1
+            while after < n and text[after].isspace():
+                after += 1
+            if after < n and text[after] == "=":
+                right = after + 1
+                while right < n and text[right].isspace():
+                    right += 1
+                spans.append((pos, min(n, right + 120)))
+        pos = text.find("p(", pos + 2)
+    return _merge_spans(spans)
+
+
+def _equals_eq_windows(text: str, rhs_len: int) -> list[tuple[int, int]]:
+    if "=" not in text:
+        return []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    pos = text.find("=")
+    while pos != -1:
+        left = pos
+        while left > 0 and text[left - 1].isspace():
+            left -= 1
+        while (
+            left > 0
+            and text[left - 1].isascii()
+            and (text[left - 1].isalnum() or text[left - 1] == "_")
+        ):
+            left -= 1
+        right = pos + 1
+        while right < n and text[right].isspace():
+            right += 1
+        spans.append((left, min(n, right + rhs_len)))
+        pos = text.find("=", pos + 1)
+    return _merge_spans(spans)
+
+
+def _scaling_law_eq_windows(text: str) -> list[tuple[int, int]]:
+    if "=" not in text or "^" not in text:
+        return []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    pos = text.find("=")
+    while pos != -1:
+        right = pos + 1
+        while right < n and text[right].isspace():
+            right += 1
+        if right < n and text[right] == "(":
+            close = text.find(")", right + 1)
+            if close != -1:
+                after = close + 1
+                while after < n and text[after].isspace():
+                    after += 1
+                if after < n and text[after] == "^":
+                    end = after + 1
+                    while end < n and not text[end].isspace() and text[end] not in ",.;":
+                        end += 1
+                    left = pos
+                    while left > 0 and text[left - 1].isspace():
+                        left -= 1
+                    while (
+                        left > 0
+                        and text[left - 1].isascii()
+                        and (text[left - 1].isalnum() or text[left - 1] == "_")
+                    ):
+                        left -= 1
+                    spans.append((left, end))
+        pos = text.find("=", pos + 1)
+    return _merge_spans(spans)
+
+
+def _comparison_eq_windows(text: str) -> list[tuple[int, int]]:
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    for match in _COMPARISON_OP_RE.finditer(text):
+        right = match.end()
+        while right < n and text[right].isspace():
+            right += 1
+        if right >= n or not (text[right].isascii() and text[right].isalpha()):
+            continue
+        left = match.start()
+        while left > 0 and text[left - 1].isspace():
+            left -= 1
+        spans.append((max(0, left - 61), min(n, right + 61)))
+    return _merge_spans(spans)
+
+
+def _iter_matches_in_windows(
+    pattern: re.Pattern[str],
+    text: str,
+    windows: list[tuple[int, int]],
+):
+    for start, end in windows:
+        yield from pattern.finditer(text, start, end)
+
+
+def extract_equation_candidates(
+    *,
+    full_text: str,
+    method_text: str,
+    experiment_text: str,
+    conclusion_text: str,
+    limit: int = 8,
+    equation_context_sentences: list[str] | None = None,
+) -> list[dict]:
     candidates: list[dict] = []
     seen = set()
 
@@ -593,23 +758,55 @@ def extract_equation_candidates(*, full_text: str, method_text: str, experiment_
             }
         )
 
-    math_like_patterns = [
-        (r"O\([^)]*\)", "method", "complexity"),
-        (r"\bp\([^)]*\)\s*=\s*[^.]{1,120}", "method", "objective"),
-        (r"\b(?:L|Loss|Err|ELBO|FID|IS|NLL)[A-Za-z0-9_]*\s*=\s*[^.]{1,120}", "experiment", "metric_equation"),
-        (r"[A-Za-z][A-Za-z0-9_]*\s*=\s*\([^)]*\)\s*\^[^\s,.;]+", "experiment", "scaling_law"),
-        (r"[A-Za-z][A-Za-z0-9_{}()\\^\s]{0,60}\s*(?:>=|<=|≤|≥|≈|≠)\s*[A-Za-z][A-Za-z0-9_{}()\\^\s]{0,60}", "method", "comparison_equation"),
-        (r"[A-Za-z][A-Za-z0-9_]*\s*=\s*[^.]{1,100}", "method", "equation"),
-    ]
+    source_text = full_text or ""
+    if "O(" in source_text:
+        for match in _COMPLEXITY_EQ_RE.finditer(source_text):
+            add_candidate(match.group(0), "method", "complexity")
+            if len(candidates) >= limit:
+                return candidates
 
-    for pattern, section, kind_hint in math_like_patterns:
-        for match in re.finditer(pattern, full_text or ""):
-            add_candidate(match.group(0), section, kind_hint)
+    has_equals = "=" in source_text
+    if has_equals:
+        for match in _iter_matches_in_windows(
+            _OBJECTIVE_EQ_RE, source_text, _objective_eq_windows(source_text)
+        ):
+            add_candidate(match.group(0), "method", "objective")
+            if len(candidates) >= limit:
+                return candidates
+
+        for match in _iter_matches_in_windows(
+            _METRIC_EQ_RE, source_text, _equals_eq_windows(source_text, 120)
+        ):
+            add_candidate(match.group(0), "experiment", "metric_equation")
+            if len(candidates) >= limit:
+                return candidates
+
+        for match in _iter_matches_in_windows(
+            _SCALING_LAW_EQ_RE, source_text, _scaling_law_eq_windows(source_text)
+        ):
+            add_candidate(match.group(0), "experiment", "scaling_law")
+            if len(candidates) >= limit:
+                return candidates
+
+    for match in _iter_matches_in_windows(
+        _COMPARISON_EQ_RE, source_text, _comparison_eq_windows(source_text)
+    ):
+        add_candidate(match.group(0), "method", "comparison_equation")
+        if len(candidates) >= limit:
+            return candidates
+
+    if has_equals:
+        for match in _iter_matches_in_windows(
+            _GENERIC_EQ_RE, source_text, _equals_eq_windows(source_text, 100)
+        ):
+            add_candidate(match.group(0), "method", "equation")
             if len(candidates) >= limit:
                 return candidates
 
     equation_sentences = pick_sentences_by_keywords(
-        " ".join(part for part in [method_text, experiment_text, conclusion_text] if part),
+        ""
+        if equation_context_sentences is not None
+        else " ".join(part for part in [method_text, experiment_text, conclusion_text] if part),
         [
             "objective",
             "loss",
@@ -623,6 +820,7 @@ def extract_equation_candidates(*, full_text: str, method_text: str, experiment_
             "equation",
         ],
         limit=limit,
+        sentences=equation_context_sentences,
     )
     for sentence in equation_sentences:
         section = "method"
@@ -733,6 +931,54 @@ def main() -> None:
     ):
         extraction_failures.append("section_coverage_poor")
 
+    split_cache: dict[str, list[str]] = {}
+
+    def sentences_for(text: str) -> list[str]:
+        if not text:
+            return []
+        cached = split_cache.get(text)
+        if cached is None:
+            cached = split_sentences(text)
+            split_cache[text] = cached
+        return cached
+
+    abstract_sentences = sentences_for(abstract)
+    intro_sentences = sentences_for(intro_text)
+    method_section_sentences = sentences_for(method_text)
+    experiment_sentences = sentences_for(experiment_text)
+    conclusion_sentences = sentences_for(conclusion_text)
+    mechanism_caption_sentences = sentences_for(mechanism_caption_text)
+    data_sentences_all = _combine_sentence_lists(
+        [
+            sentences_for(section_map.get("abstract", "")),
+            sentences_for(section_map.get("introduction", "")),
+            sentences_for(section_map.get("method", "")),
+            sentences_for(section_map.get("data", "")),
+            sentences_for(section_map.get("experiment", "")),
+        ]
+    )
+    general_sentences_all = _combine_sentence_lists(
+        [
+            abstract_sentences,
+            intro_sentences,
+            method_section_sentences,
+            experiment_sentences,
+            conclusion_sentences,
+        ]
+    )
+    task_sentences_all = _combine_sentence_lists(
+        [abstract_sentences, intro_sentences, method_section_sentences]
+    )
+    mechanism_sentences_all = _combine_sentence_lists(
+        [method_section_sentences, mechanism_caption_sentences]
+    )
+    ablation_sentences_all = _combine_sentence_lists(
+        [experiment_sentences, conclusion_sentences]
+    )
+    equation_context_sentences = _combine_sentence_lists(
+        [method_section_sentences, experiment_sentences, conclusion_sentences]
+    )
+
     candidates = candidate_map(
         abstract=abstract,
         intro_text=intro_text,
@@ -742,42 +988,60 @@ def main() -> None:
         data_text=data_text,
         section_sources=section_sources,
         max_chunks_per_section=args.max_chunks_per_section,
+        section_sentences={
+            "abstract": abstract_sentences,
+            "introduction": intro_sentences,
+            "method": method_section_sentences,
+            "experiment": experiment_sentences,
+            "conclusion": conclusion_sentences,
+            "data": data_sentences_all,
+            "general": general_sentences_all,
+        },
     )
 
+    problem_source_sentences = intro_sentences if intro_text else abstract_sentences
     problem_sentences = pick_sentences_by_keywords(
         intro_text or abstract,
         ["we address", "we investigate", "we study", "challenge", "problem", "aim", "objective", "however"],
         limit=4,
-    ) or split_sentences(intro_text or abstract)[:3]
+        sentences=problem_source_sentences,
+    ) or problem_source_sentences[:3]
     task_sentences = pick_sentences_by_keywords(
-        " ".join([abstract, intro_text, method_text]),
+        "",
         ["task", "predict", "classification", "identify", "detect", "estimate", "evaluate", "diagnos", "screen"],
         limit=5,
+        sentences=task_sentences_all,
     ) or [chunk["text"] for chunk in candidates.get("introduction", [])[:3]]
     data_sentences = pick_sentences_by_keywords(
         data_text,
         ["dataset", "datasets", "participants", "patients", "outpatients", "interviews", "corpus", "recordings", "collected"],
         limit=5,
+        sentences=data_sentences_all,
     ) or [chunk["text"] for chunk in candidates.get("data", [])[:3]]
     method_sentences = pick_sentences_by_keywords(
         method_text,
         ["we propose", "we present", "we introduce", "framework", "pipeline", "model", "method", "feature", "classifier", "fine-tun", "zero-shot"],
         limit=6,
+        sentences=method_section_sentences,
     ) or [chunk["text"] for chunk in candidates.get("method", [])[:4]]
     mechanism_sentences = extract_mechanism_flow_sentences(
-        " ".join(part for part in [method_text, mechanism_caption_text] if part),
+        "",
         limit=6,
+        sentences=mechanism_sentences_all,
     ) or method_sentences[:4]
-    result_sentences = extract_metric_claims(experiment_text) or pick_sentences_by_keywords(
+    metric_claims = extract_metric_claims(experiment_text, sentences=experiment_sentences)
+    result_sentences = metric_claims or pick_sentences_by_keywords(
         experiment_text,
         ["outperform", "improve", "accuracy", "f1", "auc", "auprc", "score", "results show", "achieved"],
         limit=6,
+        sentences=experiment_sentences,
     ) or [chunk["text"] for chunk in candidates.get("experiment", [])[:4]]
-    ablation_sentences = extract_negative_claims(" ".join(part for part in [experiment_text, conclusion_text] if part), limit=6)
+    ablation_sentences = extract_negative_claims("", limit=6, sentences=ablation_sentences_all)
     limitation_sentences = pick_sentences_by_keywords(
         conclusion_text,
         ["limitation", "future work", "however", "remain", "generaliz", "need", "further"],
         limit=4,
+        sentences=conclusion_sentences,
     ) or [chunk["text"] for chunk in candidates.get("conclusion", [])[:3]]
 
     pack = empty_evidence_pack()
@@ -795,6 +1059,7 @@ def main() -> None:
         method_text=method_text,
         experiment_text=experiment_text,
         conclusion_text=conclusion_text,
+        equation_context_sentences=equation_context_sentences,
     )
     pack["reference_candidates"] = []
     pack["candidate_chunks"] = candidates
@@ -830,8 +1095,8 @@ def main() -> None:
         "summary": {
             "paper_type": paper_type,
             "paper_type_rationale": paper_type_rationale,
-            "datasets": extract_dataset_candidates(data_text)[:8],
-            "metrics": extract_metric_claims(experiment_text)[:8],
+            "datasets": extract_dataset_candidates(data_text, sentences=data_sentences_all)[:8],
+            "metrics": metric_claims[:8],
             "mechanism_signals": mechanism_sentences[:6],
             "ablation_signals": ablation_sentences[:6],
             "equation_candidates": pack["equation_candidates"][:6],

@@ -7,10 +7,9 @@ import re
 from _pdf_text import split_sentences
 from common import normalize_title, normalize_whitespace
 
-
-def infer_paper_type(title: str, abstract: str) -> tuple[str, str]:
-    lower = f"{title} {abstract}".lower()
-    survey_terms = [
+_SURVEY_TERM_RES = tuple(
+    re.compile(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])")
+    for token in (
         "survey",
         "tutorial",
         "overview",
@@ -19,8 +18,157 @@ def infer_paper_type(title: str, abstract: str) -> tuple[str, str]:
         "scoping review",
         "meta-analysis",
         "meta analysis",
-    ]
-    if any(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", lower) for token in survey_terms):
+    )
+)
+_DATASET_CONTEXT_TOKENS = ("dataset", "benchmark", "corpus", "participants", "patients")
+_DATASET_CANDIDATE_RE = re.compile(
+    r"\b[A-Z][A-Za-z0-9+\-]{2,}(?:[ -][A-Z][A-Za-z0-9+\-]{2,})?\b"
+)
+_DIGIT_RE = re.compile(r"\d")
+_METRIC_TOKENS = (
+    "accuracy",
+    "f1",
+    "auc",
+    "auprc",
+    "mae",
+    "rmse",
+    "score",
+    "%",
+    "outperform",
+    "improv",
+    "bac",
+)
+_EXPLICIT_NEGATIVE_TOKENS = (
+    "worse",
+    "degrade",
+    "degraded",
+    "drop",
+    "dropped",
+    "decrease",
+    "decreased",
+    "unstable",
+    "instability",
+    "fail",
+    "failed",
+    "fails",
+    "collapse",
+    "collapsed",
+    "underperform",
+    "underperformed",
+    "sensitive",
+    "sensitivity",
+    "trade-off",
+    "tradeoff",
+    "hurt performance",
+    "hurts performance",
+)
+_ABLATION_TOKENS = (
+    "without",
+    "w/o",
+    "remove",
+    "removed",
+    "removing",
+    "omit",
+    "omits",
+    "omitted",
+    "omitting",
+    "ablation",
+)
+_PERFORMANCE_TOKENS = (
+    "accuracy",
+    "f1",
+    "auc",
+    "auprc",
+    "mae",
+    "rmse",
+    "score",
+    "performance",
+    "%",
+    "result",
+    "results",
+    "training",
+    "converge",
+    "convergence",
+    "stable",
+    "stability",
+    "baseline",
+)
+_POSITIVE_ONLY_TOKENS = (
+    "outperform",
+    "improv",
+    "better than",
+    "achieve",
+    "state-of-the-art",
+    "sota",
+)
+_NEGATIVE_QUALIFIER_TOKENS = ("trade-off", "tradeoff", "sensitive", "stability")
+_MECHANISM_ACTION_TOKENS = (
+    "encode",
+    "encoded",
+    "encoding",
+    "extract",
+    "extracted",
+    "project",
+    "projected",
+    "pool",
+    "pooled",
+    "fuse",
+    "fused",
+    "fusion",
+    "concat",
+    "concatenate",
+    "query",
+    "queried",
+    "align",
+    "aligned",
+    "compress",
+    "compressed",
+    "send",
+    "sent",
+    "feed",
+    "fed",
+    "generate",
+    "generated",
+    "predict",
+    "predicted",
+    "decode",
+    "decoded",
+    "update",
+    "updated",
+    "freeze",
+    "frozen",
+    "fine-tune",
+    "finetune",
+)
+_MECHANISM_FLOW_TOKENS = (
+    "input",
+    "inputs",
+    "output",
+    "outputs",
+    "token",
+    "tokens",
+    "feature",
+    "features",
+    "representation",
+    "representations",
+    "encoder",
+    "decoder",
+    "attention",
+    "module",
+    "modules",
+    "llm",
+    "language model",
+    "query token",
+    "cross-attention",
+    "projection",
+    "state",
+    "states",
+)
+
+
+def infer_paper_type(title: str, abstract: str) -> tuple[str, str]:
+    lower = f"{title} {abstract}".lower()
+    if any(pattern.search(lower) for pattern in _SURVEY_TERM_RES):
         return "survey_or_review", "The paper is an explicit survey, review, tutorial, overview, or meta-analysis."
     if title.strip().lower().startswith("position:"):
         return "position", "The title declares a position paper."
@@ -37,13 +185,15 @@ def infer_paper_type(title: str, abstract: str) -> tuple[str, str]:
     return "method", "The paper is best treated as a method-focused technical paper."
 
 
-def extract_dataset_candidates(text: str) -> list[str]:
+def extract_dataset_candidates(text: str = "", *, sentences: list[str] | None = None) -> list[str]:
     found: list[str] = []
     seen = set()
-    for sentence in split_sentences(text):
-        if not any(token in sentence.lower() for token in ["dataset", "benchmark", "corpus", "participants", "patients"]):
+    sentence_list = split_sentences(text) if sentences is None else sentences
+    for sentence in sentence_list:
+        lower = sentence.lower()
+        if not any(token in lower for token in _DATASET_CONTEXT_TOKENS):
             continue
-        candidates = re.findall(r"\b[A-Z][A-Za-z0-9+\-]{2,}(?:[ -][A-Z][A-Za-z0-9+\-]{2,})?\b", sentence)
+        candidates = _DATASET_CANDIDATE_RE.findall(sentence)
         for candidate in candidates:
             norm = candidate.lower()
             if norm in seen:
@@ -55,14 +205,15 @@ def extract_dataset_candidates(text: str) -> list[str]:
     return found
 
 
-def extract_metric_claims(text: str) -> list[str]:
+def extract_metric_claims(text: str = "", *, sentences: list[str] | None = None) -> list[str]:
     claims: list[str] = []
     seen = set()
-    for sentence in split_sentences(text):
+    sentence_list = split_sentences(text) if sentences is None else sentences
+    for sentence in sentence_list:
         lower = sentence.lower()
-        if not re.search(r"\d", sentence):
+        if not _DIGIT_RE.search(sentence):
             continue
-        if not any(token in lower for token in ["accuracy", "f1", "auc", "auprc", "mae", "rmse", "score", "%", "outperform", "improv", "bac"]):
+        if not any(token in lower for token in _METRIC_TOKENS):
             continue
         normalized = normalize_whitespace(sentence)
         key = normalize_title(normalized)
@@ -75,87 +226,34 @@ def extract_metric_claims(text: str) -> list[str]:
     return claims
 
 
-def extract_negative_claims(text: str, *, limit: int = 6) -> list[str]:
+def extract_negative_claims(
+    text: str = "",
+    *,
+    limit: int = 6,
+    sentences: list[str] | None = None,
+) -> list[str]:
     claims: list[str] = []
     seen = set()
-    explicit_negative_tokens = [
-        "worse",
-        "degrade",
-        "degraded",
-        "drop",
-        "dropped",
-        "decrease",
-        "decreased",
-        "unstable",
-        "instability",
-        "fail",
-        "failed",
-        "fails",
-        "collapse",
-        "collapsed",
-        "underperform",
-        "underperformed",
-        "sensitive",
-        "sensitivity",
-        "trade-off",
-        "tradeoff",
-        "hurt performance",
-        "hurts performance",
-    ]
-    ablation_tokens = [
-        "without",
-        "w/o",
-        "remove",
-        "removed",
-        "removing",
-        "omit",
-        "omits",
-        "omitted",
-        "omitting",
-        "ablation",
-    ]
-    performance_tokens = [
-        "accuracy",
-        "f1",
-        "auc",
-        "auprc",
-        "mae",
-        "rmse",
-        "score",
-        "performance",
-        "%",
-        "result",
-        "results",
-        "training",
-        "converge",
-        "convergence",
-        "stable",
-        "stability",
-        "baseline",
-    ]
-    positive_only_tokens = [
-        "outperform",
-        "improv",
-        "better than",
-        "achieve",
-        "state-of-the-art",
-        "sota",
-    ]
+    sentence_list = split_sentences(text) if sentences is None else sentences
 
-    for sentence in split_sentences(text):
+    for sentence in sentence_list:
         normalized = normalize_whitespace(sentence)
         if not normalized:
             continue
         lower = normalized.lower()
-        has_explicit_negative = any(token in lower for token in explicit_negative_tokens)
-        has_ablation_marker = any(token in lower for token in ablation_tokens)
-        has_performance_context = any(token in lower for token in performance_tokens) or bool(re.search(r"\d", normalized))
-        has_positive_only = any(token in lower for token in positive_only_tokens)
+        has_explicit_negative = any(token in lower for token in _EXPLICIT_NEGATIVE_TOKENS)
+        has_ablation_marker = any(token in lower for token in _ABLATION_TOKENS)
+        has_performance_context = any(token in lower for token in _PERFORMANCE_TOKENS) or bool(
+            _DIGIT_RE.search(normalized)
+        )
+        has_positive_only = any(token in lower for token in _POSITIVE_ONLY_TOKENS)
 
         if not has_explicit_negative:
             if not (has_ablation_marker and has_performance_context):
                 continue
-            if has_positive_only and not any(token in lower for token in ["trade-off", "tradeoff", "sensitive", "stability"]):
+            if has_positive_only and not any(
+                token in lower for token in _NEGATIVE_QUALIFIER_TOKENS
+            ):
                 continue
 
         key = normalize_title(normalized)
@@ -168,80 +266,24 @@ def extract_negative_claims(text: str, *, limit: int = 6) -> list[str]:
     return claims
 
 
-def extract_mechanism_flow_sentences(text: str, *, limit: int = 8) -> list[str]:
+def extract_mechanism_flow_sentences(
+    text: str = "",
+    *,
+    limit: int = 8,
+    sentences: list[str] | None = None,
+) -> list[str]:
     claims: list[str] = []
     seen = set()
-    action_tokens = [
-        "encode",
-        "encoded",
-        "encoding",
-        "extract",
-        "extracted",
-        "project",
-        "projected",
-        "pool",
-        "pooled",
-        "fuse",
-        "fused",
-        "fusion",
-        "concat",
-        "concatenate",
-        "query",
-        "queried",
-        "align",
-        "aligned",
-        "compress",
-        "compressed",
-        "send",
-        "sent",
-        "feed",
-        "fed",
-        "generate",
-        "generated",
-        "predict",
-        "predicted",
-        "decode",
-        "decoded",
-        "update",
-        "updated",
-        "freeze",
-        "frozen",
-        "fine-tune",
-        "finetune",
-    ]
-    flow_tokens = [
-        "input",
-        "inputs",
-        "output",
-        "outputs",
-        "token",
-        "tokens",
-        "feature",
-        "features",
-        "representation",
-        "representations",
-        "encoder",
-        "decoder",
-        "attention",
-        "module",
-        "modules",
-        "llm",
-        "language model",
-        "query token",
-        "cross-attention",
-        "projection",
-        "state",
-        "states",
-    ]
+    sentence_list = split_sentences(text) if sentences is None else sentences
 
-    for sentence in split_sentences(text):
+    for sentence in sentence_list:
         normalized = normalize_whitespace(sentence)
         if not normalized:
             continue
         lower = normalized.lower()
-        if not any(token in lower for token in action_tokens):
+        if not any(token in lower for token in _MECHANISM_ACTION_TOKENS):
             continue
-        if not any(token in lower for token in flow_tokens):
+        if not any(token in lower for token in _MECHANISM_FLOW_TOKENS):
             continue
         key = normalize_title(normalized)
         if key in seen:
@@ -253,10 +295,17 @@ def extract_mechanism_flow_sentences(text: str, *, limit: int = 8) -> list[str]:
     return claims
 
 
-def pick_sentences_by_keywords(text: str, keywords: list[str], *, limit: int = 5) -> list[str]:
+def pick_sentences_by_keywords(
+    text: str,
+    keywords: list[str],
+    *,
+    limit: int = 5,
+    sentences: list[str] | None = None,
+) -> list[str]:
     picked: list[str] = []
     seen = set()
-    for sentence in split_sentences(text):
+    sentence_list = split_sentences(text) if sentences is None else sentences
+    for sentence in sentence_list:
         lower = sentence.lower()
         if not any(keyword in lower for keyword in keywords):
             continue

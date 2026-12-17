@@ -4,10 +4,12 @@ import copy
 import json
 import os
 from pathlib import Path
+from urllib.parse import quote
 
+import organize
 import pytest
 
-from organize_helpers import PAPERS, snapshot
+from organize_helpers import PAPERS, snapshot, write
 
 PLAN = {
     "language": "zh-CN",
@@ -240,3 +242,78 @@ def test_flatten_with_retag_fixes_the_nested_note(run, library, tmp_path):
     code, payload = apply(run, library, tmp_path, plan)
     assert code == 0, payload
     assert tags_of(library / PAPERS / "Benchmark/SWE_bench/SWE-bench.md") == ["papers/Benchmark", "benchmark"]
+
+
+def test_prefix_index_longest_prefix_precedence_and_encodings():
+    # Intentionally list shorter prefix before longer overlapping prefix.
+    mapping = [
+        ("Research/Papers/Domain A", "Research/Papers/New A"),
+        ("Research/Papers/Domain A/Sub Paper", "Research/Papers/Special/Sub Paper"),
+        ("Research/Papers/中文 域/论文 1", "Research/Papers/新 域/论文 1"),
+        ("Research/Papers/ASCII/P1", "Research/Papers/新 域/P1"),
+    ]
+    index = organize.PrefixIndex.from_mapping(mapping)
+    encoded_zh_old = quote("Research/Papers/中文 域/论文 1", safe="/")
+    encoded_zh_new = quote("Research/Papers/新 域/论文 1", safe="/")
+
+    text = "\n".join([
+        "[[Research/Papers/Domain A/Sub Paper/note|Sub]]",
+        "[[Research/Papers/Domain A/Sub Paper]]",
+        "![a](Research/Papers/Domain%20A/Sub%20Paper/fig%201.png)",
+        "[b](<Research/Papers/Domain%20A/Sub%20Paper/fig%202.png>)",
+        "[[Research/Papers/Domain A/Other/note]]",
+        "[[Research/Papers/Domain A/Sub Paper2/note]]",
+        "[[Research/Papers/Domain A2/note]]",
+        "[[Research/Papers/中文 域/论文 1/note]]",
+        "[c](Research/Papers/中文%20域/论文%201/fig.png)",
+        f"[d]({encoded_zh_old}/fig.png)",
+        "[[Research/Papers/ASCII/P1/note]]",
+        # Repeated target to exercise memoization cache.
+        "[[Research/Papers/Domain A/Sub Paper/note|Again]]",
+    ])
+    rewritten = organize.rewrite_links(text, index)
+    lines = rewritten.splitlines()
+    assert lines == [
+        "[[Research/Papers/Special/Sub Paper/note|Sub]]",
+        "[[Research/Papers/Special/Sub Paper]]",
+        "![a](Research/Papers/Special/Sub%20Paper/fig%201.png)",
+        "[b](<Research/Papers/Special/Sub%20Paper/fig%202.png>)",
+        "[[Research/Papers/New A/Other/note]]",
+        "[[Research/Papers/New A/Sub Paper2/note]]",
+        "[[Research/Papers/Domain A2/note]]",
+        "[[Research/Papers/新 域/论文 1/note]]",
+        "[c](Research/Papers/新%20域/论文%201/fig.png)",
+        f"[d]({encoded_zh_new}/fig.png)",
+        "[[Research/Papers/新 域/P1/note]]",
+        "[[Research/Papers/Special/Sub Paper/note|Again]]",
+    ]
+    # Also confirm direct list-based rewrite_links matches index-based output identically.
+    assert organize.rewrite_links(text, mapping) == rewritten
+    assert "Research/Papers/Domain A/Sub Paper/note" in index._cache
+    assert index._cache["Research/Papers/Domain A2/note"] is None
+
+
+def test_verify_detects_residual_wiki_markdown_and_encoded_links(run, library, tmp_path):
+    code, payload = apply(run, library, tmp_path)
+    assert code == 0, payload
+    encoded_old = quote("Research/Papers/大模型/Social_Code/Social_Code.md", safe="/")
+    write(
+        library / "Daily/residual.md",
+        "\n".join([
+            "[[Research/Papers/大模型/Social_Code]]",
+            "[[Research/Papers/大模型/Social_Code/images/f.png]]",
+            f"[paper]({encoded_old})",
+            "[[Research/Papers/大模型/Social_Code_2/note]]",
+            "[[Research/Papers/社会智能/Social_Code/Social_Code]]",
+        ]) + "\n",
+    )
+    code, result = run("organize.py", "verify", vault=library)
+    assert code == 0
+    assert result["status"] == "issues"
+    issues = result["issues"]
+    assert len(issues) == 3, issues
+    assert any("Daily/residual.md: Research/Papers/大模型/Social_Code" == i.split("in ", 1)[1] for i in issues)
+    assert any("Research/Papers/大模型/Social_Code/images/f.png" in i for i in issues)
+    assert any("Research/Papers/大模型/Social_Code/Social_Code.md" in i for i in issues)
+    assert not any("Social_Code_2" in i for i in issues)
+    assert not any("社会智能" in i for i in issues)

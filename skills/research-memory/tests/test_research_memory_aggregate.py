@@ -165,3 +165,85 @@ def test_cli_prints_json_a_windows_console_can_read(tmp_path: Path, library: Pat
     result = subprocess.run([sys.executable, str(SCRIPT), "--today", "2026-11-06"], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["paper_count"] == 4
+
+
+def test_papers_walk_prunes_hidden_dirs_and_images_subdirs(
+    library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for rel in (
+        "Papers/.hidden/Hidden.zh-CN.md",
+        "Papers/AI/.git/GitNote.zh-CN.md",
+        "Papers/AI/Self_Instruct/images/FigureNote.zh-CN.md",
+        "Papers/AI/.dotfile.md",
+    ):
+        path = library / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("---\ntags: [papers/AI]\n---\n\n# Should Skip\n", encoding="utf-8")
+
+    visited: list[str] = []
+    real_walk = os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        for entry in real_walk(top, *args, **kwargs):
+            visited.append(entry[0])
+            yield entry
+
+    monkeypatch.setattr(aggregate_reading.os, "walk", spy_walk)
+    result = run(library)
+    targets = {paper["target"] for paper in result["papers"]}
+    assert targets == {"Self_Instruct.zh-CN", "Alpaca.zh-CN", "Counsel.zh-CN", "Legacy.zh-CN"}
+    base = (library / "Papers").resolve()
+    for folder in visited:
+        parts = Path(folder).relative_to(base).parts
+        assert not any(part.startswith(".") or part == "images" for part in parts)
+
+
+def test_aggregate_keeps_category_directory_named_images_while_pruning_paper_images(
+    tmp_path: Path,
+) -> None:
+    library = tmp_path / "vault"
+    paper_note = library / "Papers" / "images" / "Vision_Paper" / "Vision_Paper.zh-CN.md"
+    paper_note.parent.mkdir(parents=True, exist_ok=True)
+    paper_note.write_text(
+        "---\ntags: [papers/images]\nread_date: 2026-10-20\n---\n\n# Vision Paper\n",
+        encoding="utf-8",
+    )
+    asset_note = (
+        library / "Papers" / "images" / "Vision_Paper" / "images" / "FigureNote.zh-CN.md"
+    )
+    asset_note.parent.mkdir(parents=True, exist_ok=True)
+    asset_note.write_text(
+        "---\ntags: [papers/images]\n---\n\n# Asset Should Skip\n",
+        encoding="utf-8",
+    )
+
+    result = run(library)
+    targets = {paper["target"] for paper in result["papers"]}
+    assert targets == {"Vision_Paper.zh-CN"}
+
+
+def test_split_frontmatter_crlf_lf_and_edge_case_parity() -> None:
+    lf = "---\ntags: [papers/AI]\nread_date: 2026-10-20\n---\n\n# Title\nBody line.\n"
+    crlf = lf.replace("\n", "\r\n")
+    assert memory_vault.split_frontmatter(crlf) == memory_vault.split_frontmatter(lf)
+    assert memory_vault.split_frontmatter("\ufeff" + lf) == memory_vault.split_frontmatter(lf)
+    assert memory_vault.split_frontmatter("\ufeff" + crlf) == memory_vault.split_frontmatter(lf)
+
+    assert memory_vault.split_frontmatter("---\n---\n# Title\n") == ("", "\n# Title\n")
+    assert memory_vault.split_frontmatter("---\r\n---\r\n# Title\r\n") == ("", "\n# Title\n")
+    assert memory_vault.split_frontmatter("---\nk: v\n---  \t\nbody") == ("k: v\n", "\nbody")
+    assert memory_vault.split_frontmatter("---\nk: v\nno close") == (None, "---\nk: v\nno close")
+    assert memory_vault.split_frontmatter("plain\r\ntext\r\n") == (None, "plain\ntext\n")
+    assert memory_vault.split_frontmatter("bare\rreturn") == (None, "bare\rreturn")
+
+
+def test_link_text_preserves_wikilink_edge_cases() -> None:
+    assert memory_vault.link_text("[[target]]") == "target"
+    assert memory_vault.link_text("  [[target|Custom  Label]]  ") == "Custom Label"
+    assert memory_vault.link_text("[[target#section]]") == "target"
+    assert memory_vault.link_text("[[target#section|Label]]") == "Label"
+    assert memory_vault.link_text("[[target|]]") == "target"
+    assert memory_vault.link_text("[[]]") == "[[]]"
+    assert memory_vault.link_text("[[a]] and [[b]]") == "[[a]] and [[b]]"
+    assert memory_vault.link_text("[[[nested]]]") == "[[[nested]]]"
+    assert memory_vault.link_text("  plain   text  ") == "plain text"

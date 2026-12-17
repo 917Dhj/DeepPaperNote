@@ -26,6 +26,8 @@ KEY_RE = re.compile(r"^([A-Za-z_][\w-]*)[ \t]*:(?:[ \t]+(.*?))?[ \t]*$")
 ITEM_RE = re.compile(r"^[ \t]+-[ \t]+(.*?)[ \t]*$")
 H1_RE = re.compile(r"(?m)^#[ \t]+(.+?)[ \t]*$")
 NEW_DOMAIN_NAME_RE = re.compile(r"[\w-]+")
+FRONTMATTER_END_RE = re.compile(r"^---[ \t]*$", flags=re.MULTILINE)
+WS_COMMA_RE = re.compile(r"[,\s]+")
 
 
 def default_config_path() -> Path:
@@ -87,13 +89,30 @@ def is_paper_folder(path: Path) -> bool:
     )
 
 
+def iter_markdown_files(vault: Path):
+    """Yield `(full_path, relative_posix)` for every note outside hidden folders."""
+    vault_str = str(vault)
+    prefix_len = len(vault_str) if vault_str.endswith(os.sep) else len(vault_str) + 1
+    replace_sep = os.sep != "/"
+    for root, dirs, names in os.walk(vault_str):
+        dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+        rel_dir = root[prefix_len:]
+        if rel_dir and replace_sep:
+            rel_dir = rel_dir.replace(os.sep, "/")
+        md_names = [name for name in names if name.endswith(".md")]
+        if not md_names:
+            continue
+        if len(md_names) > 1:
+            md_names.sort()
+        for name in md_names:
+            full = os.path.join(root, name)
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            yield full, rel
+
+
 def markdown_files(vault: Path) -> list[Path]:
     """Every note in the vault outside hidden folders such as `.obsidian` and `.trash`."""
-    files = []
-    for root, dirs, names in os.walk(vault):
-        dirs[:] = sorted(name for name in dirs if not name.startswith("."))
-        files.extend(Path(root) / name for name in sorted(names) if name.endswith(".md"))
-    return files
+    return [Path(full) for full, _ in iter_markdown_files(vault)]
 
 
 @contextlib.contextmanager
@@ -164,10 +183,10 @@ def split_frontmatter(text: str) -> tuple[str | None, str]:
     text = text.removeprefix("﻿").replace("\r\n", "\n")
     if not text.startswith("---\n"):
         return None, text
-    end = re.search(r"^---[ \t]*$", text[4:], flags=re.MULTILINE)
+    end = FRONTMATTER_END_RE.search(text, 4)
     if end is None:
         return None, text
-    return text[4 : 4 + end.start()], text[4 + end.end() :]
+    return text[4 : end.start()], text[end.end() :]
 
 
 def parse_frontmatter(block: str) -> dict[str, str | list[str]]:
@@ -202,8 +221,15 @@ def as_list(value: object) -> list[str]:
     if isinstance(value, list):
         return [str(item).strip() for item in value if str(item).strip()]
     if isinstance(value, str) and value.strip():
-        return [part for part in re.split(r"[,\s]+", value.strip()) if part]
+        return [part for part in WS_COMMA_RE.split(value.strip()) if part]
     return []
+
+
+def tags_from_fields(fields: dict[str, str | list[str]] | None) -> list[str] | None:
+    """Extract normalized tags from parsed frontmatter fields, or None without frontmatter."""
+    if fields is None:
+        return None
+    return [tag.lstrip("#") for tag in as_list(fields.get("tags"))]
 
 
 def note_tags(text: str) -> list[str] | None:
@@ -211,7 +237,7 @@ def note_tags(text: str) -> list[str] | None:
     block, _ = split_frontmatter(text)
     if block is None:
         return None
-    return [tag.lstrip("#") for tag in as_list(parse_frontmatter(block).get("tags"))]
+    return tags_from_fields(parse_frontmatter(block))
 
 
 def h1_title(body: str) -> str:

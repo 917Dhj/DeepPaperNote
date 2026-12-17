@@ -49,8 +49,10 @@ NUMBER_SECTIONS: tuple[str, ...] = ()
 CORE_INFO_FIELDS: list[str] = []
 CORE_INFO_FIELD_INDEX: dict[str, int] = {}
 CORE_INFO_FIELD_ALIASES: dict[str, str] = {}
+CORE_INFO_PREFIXES: tuple[str, ...] = ()
 FIGURE_TARGET_SECTIONS: set[str] = set()
 FIGURE_LABELS: dict[str, str] = {}
+FIGURE_EXEMPT_PREFIXES: tuple[str, ...] = ()
 TAKEAWAY_SUBSECTIONS: tuple[str, ...] = ()
 TAKEAWAY_JUDGMENT_MARKER = ""
 TAKEAWAY_MAX_ITEM_CHARS = 0
@@ -61,7 +63,8 @@ CONNECTION_EMPTY_STATEMENTS: tuple[str, ...] = ()
 
 def configure_output_language(language: str | None = None) -> str:
     global ACTIVE_LANGUAGE, SCHEMA, SECTIONS, REQUIRED_SECTIONS, CORE_INFO_FIELDS
-    global CORE_INFO_FIELD_INDEX, CORE_INFO_FIELD_ALIASES, FIGURE_LABELS
+    global CORE_INFO_FIELD_INDEX, CORE_INFO_FIELD_ALIASES, CORE_INFO_PREFIXES
+    global FIGURE_LABELS, FIGURE_EXEMPT_PREFIXES
     global TAKEAWAY_SUBSECTIONS, TAKEAWAY_JUDGMENT_MARKER, TAKEAWAY_MAX_ITEM_CHARS, MY_NOTES_GUIDANCE
     global CONNECTION_SUBSECTIONS, CONNECTION_RELATION_LABELS, CONNECTION_EMPTY_STATEMENTS
     ACTIVE_LANGUAGE = normalize_output_language(language)
@@ -70,7 +73,16 @@ def configure_output_language(language: str | None = None) -> str:
     CORE_INFO_FIELDS = list(SCHEMA["core_info_fields"])
     CORE_INFO_FIELD_INDEX = {field: idx for idx, field in enumerate(CORE_INFO_FIELDS)}
     CORE_INFO_FIELD_ALIASES = dict(SCHEMA.get("core_info_aliases", {}))
+    CORE_INFO_PREFIXES = tuple(
+        f"- {field}:" for field in (*CORE_INFO_FIELDS, *CORE_INFO_FIELD_ALIASES)
+    )
     FIGURE_LABELS = dict(SCHEMA["figure_labels"])
+    FIGURE_EXEMPT_PREFIXES = (
+        "> [!figure]",
+        figure_prefix("location"),
+        figure_prefix("reason"),
+        figure_prefix("status"),
+    )
     TAKEAWAY_SUBSECTIONS = tuple(SCHEMA["takeaways_subsections"].values())
     TAKEAWAY_JUDGMENT_MARKER = str(SCHEMA["takeaways_judgment_marker"])
     TAKEAWAY_MAX_ITEM_CHARS = int(SCHEMA["takeaways_max_item_chars"])
@@ -243,6 +255,46 @@ MISSING_ASSET_MATERIALIZATION_RE = re.compile(
 MARKDOWN_IMAGE_EMBED_RE = re.compile(r"^!\[[^\]]*\]\([^)]+\)\s*$")
 FIGURE_CALLOUT_TITLE_RE = re.compile(r"^>\s*\[!figure\][+-]?\s*(.*)$")
 HTTP_URL_RE = re.compile(r"https?://\S+")
+HTTP_SCHEME_RE = re.compile(r"https?://")
+DOI_CODE_SPAN_RE = re.compile(r"`10\.\d{4,9}/")
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+H13_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$", flags=re.MULTILINE)
+TOP_LEVEL_H2_RE = re.compile(r"^##\s+(.+?)\s*$", flags=re.MULTILINE)
+H2_HEADING_RE = re.compile(r"^##\s+(.+)$")
+H3_HEADING_RE = re.compile(r"^###\s+(.+)$")
+H23_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+)$")
+NEXT_H2_RE = re.compile(r"^##\s+.+$", flags=re.MULTILINE)
+NEXT_H23_RE = re.compile(r"^(?:##|###)\s+.+$", flags=re.MULTILINE)
+CORE_INFO_LINE_RE = re.compile(r"^-\s*([^:：]+)\s*[:：]\s*(.*)$")
+LINEBREAK_TERMINAL_PUNCT_RE = re.compile(r"[。！？.!?：:]$")
+LINEBREAK_CONT_PUNCT_RE = re.compile(r"[，,；;、）)\]」』]$")
+LINEBREAK_WORD_END_RE = re.compile(r"[A-Za-z0-9`\u4e00-\u9fff]$")
+LINEBREAK_CONT_START_RE = re.compile(r"^[A-Za-z0-9`\u4e00-\u9fff(（“‘\"]")
+FENCED_MATH_LIKE_RE = re.compile(
+    r"(?:^|\\n)\s*(?:[A-Za-z][A-Za-z0-9_]*\s*=|O\(|\\sum|\\prod|\\mathcal|\\log|\\frac)"
+)
+INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]{3,120})`")
+INLINE_CODE_MATH_RE = re.compile(r"(=|O\(|\\sum|\\prod|\\mathcal|\\log|\\frac)")
+FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", flags=re.DOTALL)
+ENGLISH_CURRENCY_RE = re.compile(
+    r"\$(?=\d+(?:\.\d+)?\s+(?:thousand|million|billion|trillion|dollars?|usd)\b)",
+    flags=re.IGNORECASE,
+)
+BLOCK_MATH_RE = re.compile(r"(?<!\\)\$\$(.+?)(?<!\\)\$\$", flags=re.DOTALL)
+BLOCK_MATH_DELIM_RE = re.compile(r"(?<!\\)\$\$")
+INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$)(.+?)(?<!\\)\$(?!\$)")
+INLINE_MATH_DELIM_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$)")
+FRAC_CMD_RE = re.compile(r"(?<!\\)\\frac\b")
+ENV_RE = re.compile(r"(?<!\\)\\(begin|end)\{([A-Za-z*]+)\}")
+LEFT_CMD_RE = re.compile(r"(?<!\\)\\left\b")
+RIGHT_CMD_RE = re.compile(r"(?<!\\)\\right\b")
+WHITESPACE_RE = re.compile(r"\s+")
+LIST_BULLET_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)、])\s*")
+SENTENCE_UNIT_SPLIT_RE = re.compile(r"[。！？!?]\s*")
+COMPACT_STRIP_RE = re.compile(r"[\s，。,.；;：:、\-*+()（）【】\[\]]+")
+NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|[A-Za-z\u4e00-\u9fff]{0,8})")
+TABLE_SEP_CELL_RE = re.compile(r":?-{3,}:?")
+FRONTMATTER_RE = re.compile(r"^---\r?\n.*?\r?\n---\r?\n?", flags=re.DOTALL)
 ENGLISH_METADATA_SOURCE_SPAN_PATTERNS = (
     re.compile(r"`[^`\n]+`"),
     re.compile(r"\[[^\]\n]+\]\([^)\n]+\)"),
@@ -323,19 +375,46 @@ def resolve_note_plan_path(note_path: Path, plan_file: str) -> Path:
     return note_path.with_suffix(".plan.json")
 
 
-def inspect_note_plan(
-    plan_path: Path,
-    output_language: str | None = None,
-) -> tuple[bool, list[str]]:
-    if not plan_path.exists():
-        return False, ["planning_artifact_missing"]
+_UNSET = object()
 
+
+def _read_plan_artifact(plan_path: Path | None) -> tuple[bool, str, dict | None, str]:
+    """Read, hash, and parse the note plan JSON once.
+
+    Returns (found, sha256, plan_dict_or_none, load_error).
+    """
+    if plan_path is None or not plan_path.exists():
+        return False, "", None, "missing"
     try:
-        plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return True, ["planning_artifact_invalid_json"]
+        raw_bytes = plan_path.read_bytes()
+    except OSError:
+        return True, "", None, "invalid_json"
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True, digest, None, "invalid_json"
+    if not isinstance(parsed, dict):
+        return True, digest, None, "not_object"
+    return True, digest, parsed, ""
 
-    if not isinstance(plan, dict):
+
+def inspect_note_plan(
+    plan_path: Path | None,
+    output_language: str | None = None,
+    *,
+    plan: object = _UNSET,
+    plan_found: bool | None = None,
+    plan_load_error: str = "",
+) -> tuple[bool, list[str]]:
+    if plan is _UNSET and plan_found is None and not plan_load_error:
+        plan_found, _, plan, plan_load_error = _read_plan_artifact(plan_path)
+
+    if plan_found is False or plan_load_error == "missing":
+        return False, ["planning_artifact_missing"]
+    if plan_load_error == "invalid_json":
+        return True, ["planning_artifact_invalid_json"]
+    if plan_load_error == "not_object" or not isinstance(plan, dict):
         return True, ["planning_artifact_not_object"]
 
     issues: list[str] = []
@@ -430,7 +509,7 @@ def inspect_central_claims_plan(value: object) -> list[str]:
 
 
 def extract_headers(text: str) -> list[str]:
-    return [match.group(2).strip() for match in re.finditer(r"^(#{1,3})\s+(.+)$", text, flags=re.MULTILINE)]
+    return [match.group(2).strip() for match in H13_HEADING_RE.finditer(text)]
 
 
 def find_missing_sections(text: str) -> list[str]:
@@ -458,7 +537,7 @@ def front_matter_order_warnings(text: str) -> list[str]:
 def english_top_level_section_warnings(text: str) -> list[str]:
     if ACTIVE_LANGUAGE != "en":
         return []
-    actual = re.findall(r"^##\s+(.+?)\s*$", text, flags=re.MULTILINE)
+    actual = TOP_LEVEL_H2_RE.findall(text)
     return [] if actual == list(REQUIRED_SECTIONS) else ["top_level_section_profile_invalid"]
 
 
@@ -561,6 +640,19 @@ HONEST_MISSING_TOKENS = ("本文未给出", "论文未给出", "未报告", "没
 HONEST_MISSING_BASIS_TOKENS = ("依据", "正文", "附录", "表格", "coverage", "作者")
 HONEST_MISSING_IMPACT_TOKENS = ("影响", "限制", "受限", "不能", "无法", "结论强度")
 
+_PLACEHOLDER_ONLY_RES = tuple(
+    re.compile(pattern, flags=re.IGNORECASE) for pattern in PLACEHOLDER_ONLY_PATTERNS
+)
+_GENERIC_INNOVATION_RES = tuple(
+    re.compile(pattern, flags=re.IGNORECASE) for pattern in GENERIC_INNOVATION_PATTERNS
+)
+_GENERIC_KEY_RESULT_RES = tuple(
+    re.compile(pattern, flags=re.IGNORECASE) for pattern in GENERIC_KEY_RESULT_PATTERNS
+)
+_GENERIC_LIMITATION_RES = tuple(
+    re.compile(pattern, flags=re.IGNORECASE) for pattern in GENERIC_LIMITATION_PATTERNS
+)
+
 DOUBLE_ESCAPED_TEX_COMMANDS = {
     "alpha",
     "bar",
@@ -583,12 +675,13 @@ DOUBLE_ESCAPED_TEX_COMMANDS = {
     "tau",
     "tilde",
 }
+DOUBLE_ESCAPED_TEX_RE = re.compile(
+    r"(?<!\\)\\\\(" + "|".join(sorted(DOUBLE_ESCAPED_TEX_COMMANDS)) + r")\b"
+)
 
 
 def is_metadata_line(line: str) -> bool:
-    stripped = line.strip()
-    prefixes = [f"- {field}:" for field in (*CORE_INFO_FIELDS, *CORE_INFO_FIELD_ALIASES)]
-    return any(stripped.startswith(prefix) for prefix in prefixes)
+    return line.strip().startswith(CORE_INFO_PREFIXES)
 
 
 def is_exempt_line(line: str) -> bool:
@@ -597,18 +690,13 @@ def is_exempt_line(line: str) -> bool:
         return True
     if stripped.startswith("#"):
         return True
-    if is_metadata_line(stripped):
+    if stripped.startswith(CORE_INFO_PREFIXES):
         return True
-    if (
-        stripped.startswith("> [!figure]")
-        or stripped.startswith(figure_prefix("location"))
-        or stripped.startswith(figure_prefix("reason"))
-        or stripped.startswith(figure_prefix("status"))
-    ):
+    if stripped.startswith(FIGURE_EXEMPT_PREFIXES):
         return True
-    if re.search(r"https?://", stripped):
+    if HTTP_SCHEME_RE.search(stripped):
         return True
-    if re.search(r"`10\.\d{4,9}/", stripped):
+    if DOI_CODE_SPAN_RE.search(stripped):
         return True
     return False
 
@@ -617,7 +705,7 @@ def section_name_for_line(lines: list[str], line_index: int) -> str:
     current_section = ""
     for idx in range(0, line_index + 1):
         stripped = lines[idx].strip()
-        match = re.match(r"^##\s+(.+)$", stripped)
+        match = H2_HEADING_RE.match(stripped)
         if match:
             current_section = match.group(1).strip()
     return current_section
@@ -627,10 +715,10 @@ def subsection_name_for_line(lines: list[str], line_index: int) -> str:
     current_subsection = ""
     for idx in range(0, line_index + 1):
         stripped = lines[idx].strip()
-        if re.match(r"^##\s+.+$", stripped):
+        if H2_HEADING_RE.match(stripped):
             current_subsection = ""
             continue
-        match = re.match(r"^###\s+(.+)$", stripped)
+        match = H3_HEADING_RE.match(stripped)
         if match:
             current_subsection = match.group(1).strip()
     return current_subsection
@@ -687,19 +775,32 @@ def mixed_language_issues(text: str) -> list[dict[str, object]]:
         else:
             fenced_code_lines.update(range(fence_start, line_index + 1))
             fence_start = None
+    core_info_heading = section("core_information")
+    connections_heading = section("connections")
+    exempt_sections = {core_info_heading, connections_heading}
+    original_caption_prefix = f"*{FIGURE_LABELS['original_caption']}"
+    current_section = ""
+    current_subsection = ""
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
+        h2_match = H2_HEADING_RE.match(stripped)
+        if h2_match:
+            current_section = h2_match.group(1).strip()
+            current_subsection = ""
+        else:
+            h3_match = H3_HEADING_RE.match(stripped)
+            if h3_match:
+                current_subsection = h3_match.group(1).strip()
         if idx in fenced_code_lines:
             continue
         if ACTIVE_LANGUAGE == "en":
             checked = stripped
-            section_name = section_name_for_line(lines, idx - 1)
-            if section_name in {section("core_information"), section("connections")}:
+            if current_section in exempt_sections:
                 for pattern in ENGLISH_METADATA_SOURCE_SPAN_PATTERNS:
                     checked = pattern.sub("", checked)
-            if section_name == section("connections"):
+            if current_section == connections_heading:
                 checked = WIKILINK_SPAN_RE.sub("", checked)
-            if stripped.startswith(f"*{FIGURE_LABELS['original_caption']}"):
+            if stripped.startswith(original_caption_prefix):
                 checked = ENGLISH_METADATA_SOURCE_SPAN_PATTERNS[0].sub("", checked)
             checked = ENGLISH_CJK_ENTITY_LINK_RE.sub("", checked)
             checked = ENGLISH_MATH_SPAN_RE.sub(
@@ -707,19 +808,19 @@ def mixed_language_issues(text: str) -> list[dict[str, object]]:
                 checked,
             )
             checked = HTTP_URL_RE.sub("", checked)
-            if re.search(r"[\u4e00-\u9fff]", checked):
+            if CJK_CHAR_RE.search(checked):
                 issues.append({"line_number": idx, "line": stripped, "reason": "non_english_text_present"})
             continue
         if is_exempt_line(line):
             continue
-        section_name = section_name_for_line(lines, idx - 1)
-        if section_name in {section("core_information"), section("connections")}:
+        if current_section in exempt_sections:
             continue
-        if not re.search(r"[\u4e00-\u9fff]", stripped):
+        if not CJK_CHAR_RE.search(stripped):
             continue
         english_issue = chinese_prose_english_issue(stripped)
         if english_issue is not None:
             issues.append({"line_number": idx, "line": stripped, **english_issue})
+    _ = current_subsection
     return issues
 
 
@@ -731,7 +832,7 @@ def mechanical_translation_artifact_issues(text: str) -> list[dict[str, object]]
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped in {"---"} or re.search(r"https?://", stripped):
+        if stripped in {"---"} or HTTP_SCHEME_RE.search(stripped):
             continue
         match = MECHANICAL_TRANSLATION_ARTIFACT_RE.search(stripped)
         if not match:
@@ -830,7 +931,7 @@ def is_figure_bucket_heading(title: str) -> bool:
 def figure_bucket_heading_issues(text: str) -> list[dict[str, object]]:
     issues: list[dict[str, object]] = []
     for idx, line in enumerate(text.splitlines(), start=1):
-        match = re.match(r"^(#{2,3})\s+(.+)$", line.strip())
+        match = H23_HEADING_RE.match(line.strip())
         if not match:
             continue
         heading = match.group(2).strip()
@@ -865,8 +966,19 @@ def nonstandard_figure_placeholder_issues(text: str) -> list[dict[str, object]]:
 def figure_callout_placement_issues(text: str) -> list[dict[str, object]]:
     issues: list[dict[str, object]] = []
     lines = text.splitlines()
+    current_section = ""
+    current_subsection = ""
+    location_prefix = figure_prefix("location")
     for idx, line in enumerate(lines):
         stripped = line.strip()
+        h2_match = H2_HEADING_RE.match(stripped)
+        if h2_match:
+            current_section = h2_match.group(1).strip()
+            current_subsection = ""
+        else:
+            h3_match = H3_HEADING_RE.match(stripped)
+            if h3_match:
+                current_subsection = h3_match.group(1).strip()
         if stripped.startswith("[FIGURE_PLACEHOLDER]"):
             issues.append(
                 {
@@ -889,17 +1001,14 @@ def figure_callout_placement_issues(text: str) -> list[dict[str, object]]:
                 }
             )
 
-        current_section = section_name_for_line(lines, idx)
-        current_subsection = subsection_name_for_line(lines, idx)
         location = ""
         j = idx + 1
         while j < len(lines):
             nxt = lines[j].strip()
             if not nxt.startswith(">"):
                 break
-            prefix = figure_prefix("location")
-            if nxt.startswith(prefix):
-                location = nxt.removeprefix(prefix).strip()
+            if nxt.startswith(location_prefix):
+                location = nxt.removeprefix(location_prefix).strip()
                 break
             j += 1
 
@@ -1086,7 +1195,7 @@ def core_info_structure_issues(text: str) -> list[dict[str, object]]:
         if not stripped:
             continue
         line_number = base_line + offset
-        match = re.match(r"^-\s*([^:：]+)\s*[:：]\s*(.*)$", stripped)
+        match = CORE_INFO_LINE_RE.match(stripped)
         if not match:
             issues.append(
                 {
@@ -1158,12 +1267,12 @@ def suspicious_mid_sentence_linebreaks(text: str) -> list[dict[str, object]]:
             continue
         if is_metadata_line(current) or is_metadata_line(nxt):
             continue
-        if re.search(r"[。！？.!?：:]$", current):
+        if LINEBREAK_TERMINAL_PUNCT_RE.search(current):
             continue
-        if not re.search(r"[，,；;、）)\]」』]$", current):
-            if not re.search(r"[A-Za-z0-9`\u4e00-\u9fff]$", current):
+        if not LINEBREAK_CONT_PUNCT_RE.search(current):
+            if not LINEBREAK_WORD_END_RE.search(current):
                 continue
-        if not re.match(r"^[A-Za-z0-9`\u4e00-\u9fff(（“‘\"]", nxt):
+        if not LINEBREAK_CONT_START_RE.match(nxt):
             continue
         issues.append(
             {
@@ -1191,7 +1300,7 @@ def suspicious_code_formatted_math(text: str) -> list[dict[str, object]]:
                 fence_lines = []
             else:
                 fence_text = "\n".join(fence_lines)
-                if re.search(r"(?:^|\\n)\s*(?:[A-Za-z][A-Za-z0-9_]*\s*=|O\(|\\sum|\\prod|\\mathcal|\\log|\\frac)", fence_text):
+                if FENCED_MATH_LIKE_RE.search(fence_text):
                     issues.append(
                         {
                             "line_number": fence_start,
@@ -1207,9 +1316,9 @@ def suspicious_code_formatted_math(text: str) -> list[dict[str, object]]:
         if in_fence:
             fence_lines.append(line)
             continue
-        for match in re.finditer(r"`([^`\n]{3,120})`", line):
+        for match in INLINE_CODE_SPAN_RE.finditer(line):
             content = match.group(1).strip()
-            if re.search(r"(=|O\(|\\sum|\\prod|\\mathcal|\\log|\\frac)", content):
+            if INLINE_CODE_MATH_RE.search(content):
                 issues.append(
                     {
                         "line_number": idx,
@@ -1234,25 +1343,19 @@ def _formula_snippet(content: str, limit: int = 120) -> str:
 
 
 def _strip_fenced_code_preserve_newlines(text: str) -> str:
-    return re.sub(r"```.*?```", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+    return FENCED_CODE_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
 
 def _extract_math_blocks(text: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     sanitized = _strip_fenced_code_preserve_newlines(text)
     if ACTIVE_LANGUAGE == "en":
         # Currency amounts such as "$25 billion" are prose, not LaTeX delimiters.
-        sanitized = re.sub(
-            r"\$(?=\d+(?:\.\d+)?\s+(?:thousand|million|billion|trillion|dollars?|usd)\b)",
-            r"\$",
-            sanitized,
-            flags=re.IGNORECASE,
-        )
+        sanitized = ENGLISH_CURRENCY_RE.sub(r"\$", sanitized)
     blocks: list[dict[str, object]] = []
     issues: list[dict[str, object]] = []
     consumed_lines: set[int] = set()
 
-    block_pattern = re.compile(r"(?<!\\)\$\$(.+?)(?<!\\)\$\$", flags=re.DOTALL)
-    for match in block_pattern.finditer(sanitized):
+    for match in BLOCK_MATH_RE.finditer(sanitized):
         start = match.start()
         line_number = _line_number_from_offset(sanitized, start)
         content = match.group(1).strip()
@@ -1268,7 +1371,7 @@ def _extract_math_blocks(text: str) -> tuple[list[dict[str, object]], list[dict[
         for extra in range(line_span + 1):
             consumed_lines.add(line_number + extra)
 
-    delimiter_positions = [m.start() for m in re.finditer(r"(?<!\\)\$\$", sanitized)]
+    delimiter_positions = [m.start() for m in BLOCK_MATH_DELIM_RE.finditer(sanitized)]
     if len(delimiter_positions) % 2 == 1:
         offset = delimiter_positions[-1]
         issues.append(
@@ -1279,11 +1382,12 @@ def _extract_math_blocks(text: str) -> tuple[list[dict[str, object]], list[dict[
             }
         )
 
-    inline_pattern = re.compile(r"(?<!\\)(?<!\$)\$(?!\$)(.+?)(?<!\\)\$(?!\$)")
     for idx, line in enumerate(sanitized.splitlines(), start=1):
         if idx in consumed_lines:
             continue
-        for match in inline_pattern.finditer(line):
+        if "$" not in line:
+            continue
+        for match in INLINE_MATH_RE.finditer(line):
             content = match.group(1).strip()
             if not content:
                 continue
@@ -1295,7 +1399,7 @@ def _extract_math_blocks(text: str) -> tuple[list[dict[str, object]], list[dict[
                     "snippet": _formula_snippet(content),
                 }
             )
-        if len(re.findall(r"(?<!\\)(?<!\$)\$(?!\$)", line)) % 2 == 1:
+        if len(INLINE_MATH_DELIM_RE.findall(line)) % 2 == 1:
             issues.append(
                 {
                     "line_number": idx,
@@ -1337,7 +1441,7 @@ def _parse_group_argument(expr: str, start: int) -> int | None:
 
 
 def _has_invalid_frac_arguments(expr: str) -> bool:
-    for match in re.finditer(r"(?<!\\)\\frac\b", expr):
+    for match in FRAC_CMD_RE.finditer(expr):
         next_index = _parse_group_argument(expr, match.end())
         if next_index is None:
             return True
@@ -1349,8 +1453,7 @@ def _has_invalid_frac_arguments(expr: str) -> bool:
 
 def _has_environment_mismatch(expr: str) -> bool:
     stack: list[str] = []
-    pattern = re.compile(r"(?<!\\)\\(begin|end)\{([A-Za-z*]+)\}")
-    for kind, env in pattern.findall(expr):
+    for kind, env in ENV_RE.findall(expr):
         if kind == "begin":
             stack.append(env)
             continue
@@ -1361,12 +1464,11 @@ def _has_environment_mismatch(expr: str) -> bool:
 
 
 def _has_left_right_mismatch(expr: str) -> bool:
-    return len(re.findall(r"(?<!\\)\\left\b", expr)) != len(re.findall(r"(?<!\\)\\right\b", expr))
+    return len(LEFT_CMD_RE.findall(expr)) != len(RIGHT_CMD_RE.findall(expr))
 
 
 def _has_double_escaped_tex_command(expr: str) -> bool:
-    pattern = r"(?<!\\)\\\\(" + "|".join(sorted(DOUBLE_ESCAPED_TEX_COMMANDS)) + r")\b"
-    return bool(re.search(pattern, expr))
+    return bool(DOUBLE_ESCAPED_TEX_RE.search(expr))
 
 
 def math_render_issues(text: str) -> list[dict[str, object]]:
@@ -1437,10 +1539,10 @@ def section_body(text: str, heading: str) -> str:
     if not match:
         return ""
     start = match.end()
-    next_match = re.search(r"^##\s+.+$", text[start:], flags=re.MULTILINE)
+    next_match = NEXT_H2_RE.search(text, start)
     if not next_match:
         return text[start:]
-    return text[start : start + next_match.start()]
+    return text[start : next_match.start()]
 
 
 def subsection_body(text: str, section_heading: str, subsection_heading: str) -> str:
@@ -1452,28 +1554,24 @@ def subsection_body(text: str, section_heading: str, subsection_heading: str) ->
     if not match:
         return ""
     start = match.end()
-    next_match = re.search(r"^(?:##|###)\s+.+$", body[start:], flags=re.MULTILINE)
+    next_match = NEXT_H23_RE.search(body, start)
     if not next_match:
         return body[start:]
-    return body[start : start + next_match.start()]
+    return body[start : next_match.start()]
 
 
 def cleaned_section_lines(body: str) -> list[str]:
     lines: list[str] = []
+    original_caption_prefix = f"*{FIGURE_LABELS['original_caption']}"
     for raw_line in body.splitlines():
         stripped = raw_line.strip()
         if not stripped:
             continue
-        if (
-            stripped.startswith("> [!figure]")
-            or stripped.startswith(figure_prefix("location"))
-            or stripped.startswith(figure_prefix("reason"))
-            or stripped.startswith(figure_prefix("status"))
-        ):
+        if stripped.startswith(FIGURE_EXEMPT_PREFIXES):
             continue
         if stripped.startswith("!["):
             continue
-        if stripped.startswith(f"*{FIGURE_LABELS['original_caption']}") and stripped.endswith("*"):
+        if stripped.startswith(original_caption_prefix) and stripped.endswith("*"):
             continue
         if stripped.startswith("> "):
             stripped = stripped[2:].strip()
@@ -1486,19 +1584,24 @@ def normalized_section_content(body: str) -> str:
 
 
 def normalize_lint_whitespace(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
+    return WHITESPACE_RE.sub(" ", text).strip()
 
 
-def matches_any_pattern(text: str, patterns: list[str]) -> bool:
+def matches_any_pattern(text: str, patterns: list[str] | tuple[re.Pattern[str], ...]) -> bool:
     normalized = normalize_lint_whitespace(text)
-    return any(re.search(pattern, normalized, flags=re.IGNORECASE) for pattern in patterns)
+    return any(
+        pattern.search(normalized)
+        if isinstance(pattern, re.Pattern)
+        else re.search(pattern, normalized, flags=re.IGNORECASE)
+        for pattern in patterns
+    )
 
 
 def is_placeholder_like(text: str) -> bool:
     normalized = normalize_lint_whitespace(text)
     if not normalized:
         return True
-    return matches_any_pattern(normalized, PLACEHOLDER_ONLY_PATTERNS)
+    return matches_any_pattern(normalized, _PLACEHOLDER_ONLY_RES)
 
 
 def issue(section: str, reason: str, severity: str, snippet: str) -> dict[str, object]:
@@ -1513,27 +1616,30 @@ def issue(section: str, reason: str, severity: str, snippet: str) -> dict[str, o
 def text_units(body: str) -> list[str]:
     units: list[str] = []
     for line in cleaned_section_lines(body):
-        stripped = re.sub(r"^(?:[-*+]|\d+[.)、])\s*", "", line).strip()
+        stripped = LIST_BULLET_PREFIX_RE.sub("", line).strip()
         if stripped:
             units.append(stripped)
     if units:
         return units
     return [
         part.strip()
-        for part in re.split(r"[。！？!?]\s*", normalized_section_content(body))
+        for part in SENTENCE_UNIT_SPLIT_RE.split(normalized_section_content(body))
         if part.strip()
     ]
 
 
-def meaningful_units(body: str, generic_patterns: list[str] | None = None) -> list[str]:
-    generic_patterns = generic_patterns or []
+def meaningful_units(
+    body: str,
+    generic_patterns: list[str] | tuple[re.Pattern[str], ...] | None = None,
+) -> list[str]:
+    generic_patterns = generic_patterns or ()
     kept: list[str] = []
     for unit in text_units(body):
         if is_placeholder_like(unit):
             continue
         if generic_patterns and matches_any_pattern(unit, generic_patterns):
             continue
-        compact = re.sub(r"[\s，。,.；;：:、\-*+()（）【】\[\]]+", "", unit)
+        compact = COMPACT_STRIP_RE.sub("", unit)
         if len(compact) < 12:
             continue
         kept.append(unit)
@@ -1541,7 +1647,7 @@ def meaningful_units(body: str, generic_patterns: list[str] | None = None) -> li
 
 
 def has_number_token(text: str) -> bool:
-    return bool(re.search(r"\d+(?:\.\d+)?\s*(?:%|％|[A-Za-z\u4e00-\u9fff]{0,8})", text))
+    return bool(NUMBER_TOKEN_RE.search(text))
 
 
 def is_honest_missing_declaration(text: str) -> bool:
@@ -1571,7 +1677,7 @@ def inspect_substantive_content(text: str) -> list[dict[str, object]]:
     contributions_heading = section("contributions")
     innovation = section_body(text, contributions_heading)
     innovation_content = normalized_section_content(innovation)
-    innovation_units = meaningful_units(innovation, GENERIC_INNOVATION_PATTERNS)
+    innovation_units = meaningful_units(innovation, _GENERIC_INNOVATION_RES)
     if not innovation_units:
         issues.append(issue(contributions_heading, "innovation_empty_shell", "error", innovation_content))
     elif len(innovation_units) < 2:
@@ -1582,7 +1688,7 @@ def inspect_substantive_content(text: str) -> list[dict[str, object]]:
         results_content = normalized_section_content(results_body)
         if is_honest_missing_declaration(results_content):
             issues.append(issue(results_heading, "key_results_honest_missing_not_allowed", "error", results_content))
-        elif not meaningful_units(results_body, GENERIC_KEY_RESULT_PATTERNS):
+        elif not meaningful_units(results_body, _GENERIC_KEY_RESULT_RES):
             issues.append(issue(results_heading, "key_results_empty_shell", "error", results_content))
         elif results_heading in NUMBER_SECTIONS and not has_number_token(results_content):
             issues.append(issue(results_heading, "key_results_quantitative_result_missing", "warning", results_content))
@@ -1590,7 +1696,7 @@ def inspect_substantive_content(text: str) -> list[dict[str, object]]:
     limitations_heading = section("limitations")
     limitations = section_body(text, limitations_heading)
     limitations_content = normalized_section_content(limitations)
-    if not meaningful_units(limitations, GENERIC_LIMITATION_PATTERNS):
+    if not meaningful_units(limitations, _GENERIC_LIMITATION_RES):
         issues.append(issue(limitations_heading, "limitations_empty_shell", "error", limitations_content))
 
     for section_heading in MIDDLE_SECTIONS:
@@ -1724,20 +1830,14 @@ def valid_iso_day(value: object) -> bool:
     return True
 
 
-def plan_paper_type(plan_path: Path | None) -> str:
-    try:
-        plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return ""
+def plan_paper_type(plan_path: Path | dict | None) -> str:
+    plan = plan_path if isinstance(plan_path, dict) else load_plan(plan_path)
     value = plan.get("paper_type", "") if isinstance(plan, dict) else ""
     return value.strip() if isinstance(value, str) else ""
 
 
-def plan_reader_research_direction(plan_path: Path | None) -> str:
-    try:
-        plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return ""
+def plan_reader_research_direction(plan_path: Path | dict | None) -> str:
+    plan = plan_path if isinstance(plan_path, dict) else load_plan(plan_path)
     value = plan.get("reader_research_direction", "") if isinstance(plan, dict) else ""
     return value if isinstance(value, str) else ""
 
@@ -1838,7 +1938,7 @@ def body_wikilink_issues(text: str) -> list[dict[str, object]]:
         if stripped.startswith("```"):
             in_fence = not in_fence
             continue
-        heading = re.match(r"^##\s+(.+)$", stripped)
+        heading = H2_HEADING_RE.match(stripped)
         if heading and not in_fence:
             current = heading.group(1).strip()
             if current == section("my_notes"):
@@ -1858,7 +1958,7 @@ def inspect_my_notes(text: str) -> list[dict[str, object]]:
     if not match:
         return []
     issues: list[dict[str, object]] = []
-    later_heading = re.search(r"^##\s+.+$", text[match.end():], flags=re.MULTILINE)
+    later_heading = NEXT_H2_RE.search(text, match.end())
     if later_heading:
         issues.append(issue(heading, "my_notes_not_last", "error", later_heading.group(0)))
     body = section_body(text, heading).strip()
@@ -1880,7 +1980,7 @@ def _table_blocks(body: str) -> list[list[list[str]]]:
         stripped = line.strip()
         if stripped.startswith("|") and stripped.endswith("|"):
             cells = [cell.strip() for cell in stripped.strip("|").split("|")]
-            if not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+            if not all(TABLE_SEP_CELL_RE.fullmatch(cell) for cell in cells):
                 current.append(cells)
         elif current:
             tables.append(current)
@@ -1952,11 +2052,11 @@ def strip_frontmatter(text: str) -> str:
     Tolerates CRLF (\\r\\n) line endings so notes written on Windows are
     stripped the same way as LF notes.
     """
-    return re.sub(r"^---\r?\n.*?\r?\n---\r?\n?", "", text, count=1, flags=re.DOTALL)
+    return FRONTMATTER_RE.sub("", text, count=1)
 
 
 def main() -> None:
-    from common import emit, json_input_sha256, runtime_config
+    from common import emit, runtime_config
 
     args = parser().parse_args()
     config = runtime_config(cli_overrides={"output_language": args.language})
@@ -1978,20 +2078,26 @@ def main() -> None:
     core_info_issues = core_info_structure_issues(text)
     reference_hygiene_issues = inspect_reference_hygiene(text)
     plan_path = resolve_note_plan_path(path, args.plan_file)
-    plan = load_plan(plan_path)
+    plan_found, note_plan_sha256, loaded_plan, plan_load_error = _read_plan_artifact(plan_path)
+    plan = loaded_plan if isinstance(loaded_plan, dict) else {}
     configure_paper_type(note_paper_type(text, plan))
     missing_sections = find_missing_sections(text)
     substantive_issues = inspect_substantive_content(text)
-    note_plan_sha256 = json_input_sha256(plan_path)
-    planning_artifact_found, planning_artifact_issues = inspect_note_plan(plan_path, output_language)
+    planning_artifact_found, planning_artifact_issues = inspect_note_plan(
+        plan_path,
+        output_language,
+        plan=loaded_plan,
+        plan_found=plan_found,
+        plan_load_error=plan_load_error,
+    )
     substantive_issues.extend(inspect_connections(text, plan))
     substantive_issues.extend(inspect_workflow(text, plan))
     substantive_issues.extend(inspect_secondary_type(text, plan))
     substantive_issues.extend(inspect_weak_evidence_callout(text, plan))
     substantive_issues.extend(
-        inspect_takeaway_judgment(text, plan_reader_research_direction(plan_path))
+        inspect_takeaway_judgment(text, plan_reader_research_direction(plan))
     )
-    frontmatter_problems = frontmatter_issues(text, plan_paper_type(plan_path))
+    frontmatter_problems = frontmatter_issues(text, plan_paper_type(plan))
     warnings.extend(frontmatter_problems)
     warnings.extend(inspect_figure_callouts(text))
     for issue in figure_issues:

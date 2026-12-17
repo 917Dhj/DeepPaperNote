@@ -21,11 +21,40 @@ from datetime import date
 from pathlib import Path
 
 import memory_format
-from memory_vault import h1_title, locate, memory_path, sha256_file, split_frontmatter
+from memory_vault import H1_RE, h1_title, locate, memory_path, sha256_file, split_frontmatter
+
+TITLE_CHUNK_SIZE = 4096
 
 
 class Refused(Exception):
     pass
+
+
+def _read_note_title(path: Path) -> str:
+    """Read only the prefix chunk(s) needed to find the first H1 heading after frontmatter."""
+    chunks: list[str] = []
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        while True:
+            chunk = handle.read(TITLE_CHUNK_SIZE)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            text = "".join(chunks)
+            has_fm_start = text.startswith("---\n") or text.startswith("---\r\n")
+            block, body = split_frontmatter(text)
+            if has_fm_start and block is None:
+                continue
+            match = H1_RE.search(body)
+            if match is not None:
+                if match.end() < len(body) or body.endswith("\n"):
+                    return " ".join(match.group(1).split())
+                rest = handle.readline()
+                if rest:
+                    chunks.append(rest)
+                    _, body = split_frontmatter("".join(chunks))
+                return h1_title(body)
+    _, body = split_frontmatter("".join(chunks))
+    return h1_title(body)
 
 
 def _resolve_evidence(vault: Path, observations: list[dict] | None) -> list[dict] | None:
@@ -35,10 +64,18 @@ def _resolve_evidence(vault: Path, observations: list[dict] | None) -> list[dict
     wanted = {str(target) for item in observations for target in item.get("evidence") or []}
     titles: dict[str, str] = {}
     if wanted:
-        for path in vault.rglob("*.md"):
-            if path.stem in wanted and path.stem not in titles:
-                _, body = split_frontmatter(path.read_text(encoding="utf-8-sig", errors="replace"))
-                titles[path.stem] = h1_title(body) or path.stem
+        for dirpath, dirnames, filenames in os.walk(vault, followlinks=False):
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            for filename in filenames:
+                if not filename.endswith(".md") or filename == ".md":
+                    continue
+                stem = filename[:-3]
+                if stem in wanted and stem not in titles:
+                    titles[stem] = _read_note_title(Path(dirpath) / filename) or stem
+                    if len(titles) == len(wanted):
+                        break
+            if len(titles) == len(wanted):
+                break
     missing = sorted(wanted - titles.keys())
     if missing:
         raise Refused(f"Evidence links match no note in the vault: {', '.join(missing)}")

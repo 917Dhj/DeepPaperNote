@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "deeppapernote",
   "displayName": "DeepPaperNote",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Turn one research paper into an evidence-first Obsidian deep-reading note, with research memory, wiki organization, and glossary skills.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

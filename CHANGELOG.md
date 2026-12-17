@@ -12,6 +12,23 @@ Add an entry here when the project meaningfully changes for users, for example:
 
 ## Unreleased
 
+## v3.1.0
+
+DeepPaperNote runs substantially faster on large Obsidian vaults and long papers—with pure Python optimizations and zero extra dependencies—and adds official plugin support for Google Antigravity.
+
+### Added
+
+- **Antigravity plugin support.** Added `.antigravity-plugin/plugin.json` and the project logo so all four skills (`deeppapernote`, `paper-glossary`, `research-memory`, and `organize-wiki`) install cleanly as a plugin on Google Antigravity alongside Claude Code and Codex.
+
+### Improved
+
+- **End-to-end pipeline performance (4.4× faster).** In benchmark runs on a 30-page paper against a 400-note vault with 150 glossary terms, the 6-stage preparation pipeline dropped from 20.1s to 4.6s with identical note semantics and pixel-identical 300-DPI figures.
+- **Obsidian vault scaling.** Vault connection scanning dropped from ~9.6s to ~65ms on a 400-note vault (>140× faster), glossary term lookup is ~19× faster, and Formal Save is ~2.6× faster with single-lock vault scanning and deduplicated PDF hashing.
+- **PDF and figure extraction (~50–60% faster).** Full-document caption anchors are now extracted once in `extract_source_text.py` and reused by `extract_pdf_assets.py` (verified against the actual PDF SHA-256 on disk, with full-document fallback for standalone runs), preserving >40-page cross-page caption disambiguation. Per-page layout caching, single-render 96-DPI crops, and `PIL.ImageDraw` temporary review grids (with MuPDF fallback) reduce extraction overhead while keeping final 300-DPI archived figures pixel-identical.
+- **Online metadata lookup (~3–4× faster).** Crossref, OpenAlex, Semantic Scholar, and arXiv are now queried concurrently across distinct hosts while staying serialized per host and merging observations in deterministic order, with cached TLS contexts.
+- **Linting, startup, and environment checks.** Lazy-loading PyMuPDF removes ~60ms from non-PDF CLI invocations, long-note linting is 2.3× faster (6.4× on compute), equation extraction avoids regex backtracking, and `check_environment.py` caps directory scanning to depth 3 (~76× faster).
+- **Companion skills scaling.** On 500-paper libraries, `organize-wiki` preview is ~7.8× faster and library scanning 3.3× faster; `paper-glossary` proposal generation is ~12× faster and article linking 5.3× faster with byte-identical `proposal_sha256`; `research-memory` reading aggregation is ~2.1× faster.
+
 ## v3.0.0
 
 DeepPaperNote now reads each paper by its type, and every note joins your vault.

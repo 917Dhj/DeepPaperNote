@@ -361,3 +361,74 @@ def test_cjk_text_passes_the_text_quality_check(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert manifest["text_quality"]["status"] == "readable"
+
+
+@pytest.mark.parametrize("max_pages", [None, 2])
+def test_extract_source_text_opens_pdf_once_and_persists_full_doc_anchors(
+    tmp_path: Path, monkeypatch, max_pages: int | None
+) -> None:
+    if fitz is None:
+        pytest.skip("PyMuPDF is required for single-open tests.")
+    pdf_path = tmp_path / "paper.pdf"
+    write_test_pdf(
+        pdf_path,
+        [
+            "Abstract\nThis paper validates single-open PDF source extraction.",
+            "Method\nFigure 1: Main model architecture overview.",
+            "References\n[1] Reference entry.",
+            "Appendix\nA. Extra Experiments\nTable A1. Appendix ablation numbers.",
+            "Figure 9: Late appendix qualitative result.",
+        ],
+    )
+    fetch_path = tmp_path / "fetch.json"
+    manifest_path = tmp_path / "paper_source_manifest.json"
+    fetch_path.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "script": "fetch_pdf.py",
+                "paper_id": "paper:single-open",
+                "title": "Single Open Paper",
+                "pdf_path": str(pdf_path),
+                "identity_contract": {
+                    "artifact_type": "canonical_identity",
+                    "schema_version": 2,
+                    "paper_id": "paper:single-open",
+                    "identity_verdict": "accepted",
+                    "work_level_identity": {"title": "Single Open Paper"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    open_count = 0
+    real_open = fitz.open
+
+    def counting_open(*args, **kwargs):
+        nonlocal open_count
+        open_count += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(extract_source_text.fitz, "open", counting_open)
+    argv = [
+        "extract_source_text.py",
+        "--input",
+        str(fetch_path),
+        "--output",
+        str(manifest_path),
+    ]
+    if max_pages is not None:
+        argv.extend(["--max-pages", str(max_pages)])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    extract_source_text.main()
+
+    assert open_count == 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["coverage"]["total_pages"] == 5
+    assert manifest["coverage"]["appendix_detected"] is True
+    assert manifest["coverage"]["appendix_start_page"] == 4
+    assert manifest["appendix_index"]["sections"][0]["title"] == "A. Extra Experiments"
+    assert manifest["caption_anchors"]["schema_version"] == 1
+    assert set(manifest["caption_anchors"]["by_page"]) == {"2", "4", "5"}

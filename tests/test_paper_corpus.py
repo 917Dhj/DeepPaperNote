@@ -73,7 +73,7 @@ def gap_reason(expectation: dict, check: str) -> str | None:
 def corpus_params() -> list:
     params = []
     for paper, expectation in EXPECTATIONS.items():
-        marks = [pytest.mark.corpus]
+        marks = [pytest.mark.corpus, pytest.mark.xdist_group(name=paper)]
         for check in check_ids(expectation):
             reason = gap_reason(expectation, check)
             if reason:
@@ -187,6 +187,8 @@ def run_preparation(pdf_path: Path, workdir: Path, env: dict[str, str]) -> dict:
         env,
         "--input",
         fetch,
+        "--source-manifest",
+        manifest,
         "--assets-dir",
         workdir / "assets",
         "--output",

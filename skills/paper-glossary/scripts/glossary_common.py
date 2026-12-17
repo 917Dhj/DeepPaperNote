@@ -8,12 +8,23 @@ from time import perf_counter
 from typing import Any
 
 
+_RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i"})
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
 def elapsed_ms(started: float) -> int:
     return max(0, round((perf_counter() - started) * 1000))
 
 
 def normalize_whitespace(value: str) -> str:
-    return re.sub(r"\s+", " ", value).strip()
+    return " ".join(value.split())
+
+
+def re_ignorecase_key(value: str) -> str:
+    """Unicode-sound fold key matching Python re.IGNORECASE equivalence classes."""
+    if "\u0130" in value or "\u0131" in value:
+        return value.translate(_RE_IGNORECASE_FOLD).casefold()
+    return value.casefold()
 
 
 def canonical_sha256(value: Any) -> str:
@@ -95,7 +106,7 @@ def writer_mappings_sha256(
 
 
 def _valid_digest(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+    return isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
 
 
 def _validated_term_sequence(value: Any, label: str) -> list[dict[str, Any]]:

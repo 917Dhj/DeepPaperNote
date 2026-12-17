@@ -62,15 +62,26 @@ def admitted_target_directory(value: str) -> str:
 
 
 def recalled_connections(
-    evidence_pack: dict, source_manifest: dict, config: dict, language: str, own_directory: str
+    evidence_pack: dict,
+    source_manifest: dict,
+    config: dict,
+    language: str,
+    own_directory: str,
+    *,
+    body_text: str | None = None,
 ) -> dict:
     references = evidence_pack.get("reference_candidates", []) or []
     try:
+        resolved_body = (
+            body_text
+            if body_text is not None
+            else body_text_from_raw_sections(source_manifest.get("raw_sections_path"))
+        )
         return connection_candidates(
             config,
             references if isinstance(references, list) else [],
             # Body only: a dataset named just in the bibliography is not shared work.
-            body_text_from_raw_sections(source_manifest.get("raw_sections_path")),
+            resolved_body,
             language,
             own_directory=own_directory or None,
         )
@@ -475,6 +486,7 @@ def bundle(
     )
     identity_contract = identity_contract_summary(metadata, source_manifest)
     canonical_metadata = accepted_bundle_metadata(metadata, identity_contract)
+    body_text = body_text_from_raw_sections(source_manifest.get("raw_sections_path"))
 
     return {
         "status": "ok",
@@ -522,11 +534,14 @@ def bundle(
         },
         "source_index": source_index(source_manifest),
         "connection_candidates": recalled_connections(
-            evidence_pack, source_manifest, config, resolved_output_language, own_directory
+            evidence_pack,
+            source_manifest,
+            config,
+            resolved_output_language,
+            own_directory,
+            body_text=body_text,
         ),
-        "glossary_terms": glossary_terms(
-            config, body_text_from_raw_sections(source_manifest.get("raw_sections_path"))
-        ),
+        "glossary_terms": glossary_terms(config, body_text),
         "research_memory": read_research_memory(config, resolved_output_language),
         "figure_table_manifest": figure_table_manifest(
             figure_decisions_wrapper,

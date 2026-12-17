@@ -332,3 +332,100 @@ def test_no_glossary_means_no_suggestion(tmp_path: Path, vault: Path) -> None:
     home = home_with_glossary(tmp_path, None)
     payload = receipt(save(tmp_path, vault, home, frontmatter_note("plain method")))
     assert payload["glossary_followup"]["status"] == "not_configured"
+
+
+# --- Wave 2A regression tests ------------------------------------------------
+
+
+def test_glossary_prefilter_preserves_unicode_ignorecase_and_acronym_parity(
+    tmp_path: Path, vault: Path
+) -> None:
+    terms_dir = vault / "Glossary"
+    term_note(terms_dir, "Itemization", aliases="[item]")
+    term_note(terms_dir, "Kelvin", aliases="[kelvin]")
+    term_note(terms_dir, "Sigma", aliases="[σ-algebra]")
+    term_note(terms_dir, "Micro", aliases="[µm]")
+    term_note(terms_dir, "LongS", aliases="[simple]")
+
+    body = (
+        "An \u0130tem and an \u0131tem appear here. "
+        "Temperature in \u212aelvin and \u03c2-algebra with \u03bcm scale and \u017fimple rule. "
+        "Lowercase dpo and XDPO and DPO2 must not match."
+    )
+    terms = by_term(recall(tmp_path, vault, body=body))
+    assert terms["Itemization"]["occurrences"] == 2
+    assert terms["Kelvin"]["occurrences"] == 1
+    assert terms["Sigma"]["occurrences"] == 1
+    assert terms["Micro"]["occurrences"] == 1
+    assert terms["LongS"]["occurrences"] == 1
+    assert "DPO" not in terms
+
+
+def test_read_term_notes_single_pass_handles_bom_crlf_comments_and_no_frontmatter(
+    tmp_path: Path,
+) -> None:
+    terms_dir = tmp_path / "Glossary"
+    terms_dir.mkdir()
+    (terms_dir / "CRLF_Term.md").write_bytes(
+        b"\xef\xbb\xbf---\r\n# YAML comment should not be H1\r\naliases: [CRLF Alias]\r\n---\r\n\r\n# Real CRLF Title\r\n"
+    )
+    (terms_dir / "NoFrontmatter.md").write_text("# Plain Heading\n\nBody.\n", encoding="utf-8")
+
+    notes, warnings = glossary_terms.read_term_notes(terms_dir)
+    assert warnings == []
+    by_stem = {note["path"].stem: note for note in notes}
+    assert by_stem["CRLF_Term"]["term"] == "Real CRLF Title"
+    assert "CRLF Alias" in by_stem["CRLF_Term"]["names"]
+    assert by_stem["NoFrontmatter"]["term"] == "Plain Heading"
+
+
+def test_vault_stem_counts_ignores_dotdirs(tmp_path: Path, vault: Path) -> None:
+    (vault / ".trash").mkdir()
+    (vault / ".trash" / "DPO.md").write_text("# Deleted copy\n", encoding="utf-8")
+    (vault / ".obsidian" / "DPO.md").write_text("# Hidden copy\n", encoding="utf-8")
+    assert by_term(recall(tmp_path, vault))["DPO"]["link"] == "[[DPO]]"
+
+
+def test_bundle_reads_raw_sections_once(tmp_path: Path, vault: Path, monkeypatch) -> None:
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text(
+        json.dumps({"record_type": "section", "kind": "method", "text": "We use DPO."}),
+        encoding="utf-8",
+    )
+    calls = 0
+    real_reader = glossary_terms.body_text_from_raw_sections
+
+    def counting_reader(path):
+        nonlocal calls
+        calls += 1
+        return real_reader(path)
+
+    monkeypatch.setattr(build_synthesis_bundle, "body_text_from_raw_sections", counting_reader)
+    monkeypatch.setattr(
+        build_synthesis_bundle,
+        "runtime_config",
+        lambda **_: {**dpn_config(vault), "output_language": "zh-CN"},
+    )
+    monkeypatch.setattr(
+        glossary_terms, "default_config_path", lambda: glossary_config(tmp_path, vault)
+    )
+    synthesis = build_synthesis_bundle.bundle(
+        metadata={"title": "Paper"},
+        evidence_wrapper={"evidence_pack": {}},
+        figures_wrapper={"output_language": "zh-CN", "figure_plan": {}},
+        assets_wrapper={},
+        figure_decisions_wrapper={"output_language": "zh-CN", "decisions": []},
+        source_manifest={
+            "raw_sections_path": str(raw),
+            "identity_contract": {
+                "artifact_type": "canonical_identity",
+                "schema_version": 2,
+                "paper_id": "paper:x",
+                "identity_verdict": "accepted",
+                "work_level_identity": {"title": "Paper"},
+                "accepted_metadata": {"title": "Paper"},
+            },
+        },
+    )
+    assert calls == 1
+    assert [item["link"] for item in synthesis["glossary_terms"]["terms"]] == ["[[DPO]]"]

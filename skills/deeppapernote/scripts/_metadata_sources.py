@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import re
 import ssl
@@ -9,8 +10,9 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from _identity import (
     _record_arxiv_id,
@@ -79,11 +81,19 @@ def http_get_bytes(url: str, *, timeout: int = 60, headers: dict[str, str] | Non
         return response.read()
 
 
+@lru_cache(maxsize=1)
+def _cached_ssl_context(cafile: str) -> ssl.SSLContext | None:
+    try:
+        return ssl.create_default_context(cafile=cafile)
+    except Exception:
+        return None
+
+
 def https_ssl_context(url: str) -> ssl.SSLContext | None:
     if not str(url).lower().startswith("https://") or certifi is None:
         return None
     try:
-        return ssl.create_default_context(cafile=certifi.where())
+        return _cached_ssl_context(certifi.where())
     except Exception:
         return None
 
@@ -553,46 +563,135 @@ def collect_metadata_observations(record: dict[str, Any]) -> list[dict[str, Any]
         if observation not in observations:
             observations.append(observation)
 
+    ObservationTuple = tuple[
+        str,
+        str,
+        str,
+        dict[str, Any] | None,
+        dict[str, str] | None,
+    ]
+    ProviderTask = Callable[[], ObservationTuple]
+
+    planned_tasks: list[tuple[str, ProviderTask]] = []
+
     if doi:
-        crossref = fetch_crossref_by_doi(doi)
-        append("crossref", "doi", doi, crossref)
-        openalex = fetch_openalex_by_doi(doi)
-        append("openalex", "doi", doi, openalex)
-        sem = choose_best_title_match(title or doi, search_semantic_scholar(doi, limit=3))
-        append("semantic_scholar", "doi", doi, sem)
+        planned_tasks.append(
+            ("crossref", lambda: ("crossref", "doi", doi, fetch_crossref_by_doi(doi), None))
+        )
+        planned_tasks.append(
+            ("openalex", lambda: ("openalex", "doi", doi, fetch_openalex_by_doi(doi), None))
+        )
+        planned_tasks.append(
+            (
+                "semanticscholar",
+                lambda: (
+                    "semantic_scholar",
+                    "doi",
+                    doi,
+                    choose_best_title_match(title or doi, search_semantic_scholar(doi, limit=3)),
+                    None,
+                ),
+            )
+        )
 
     if arxiv_id:
-        arxiv = safe_fetch_arxiv_entries(id_list=arxiv_id, max_results=1)
-        if arxiv:
-            append("arxiv", "arxiv_id", arxiv_id, arxiv[0])
+        def _fetch_arxiv_by_id() -> ObservationTuple:
+            arxiv = safe_fetch_arxiv_entries(id_list=arxiv_id, max_results=1)
+            return ("arxiv", "arxiv_id", arxiv_id, arxiv[0] if arxiv else None, None)
+
+        planned_tasks.append(("arxiv", _fetch_arxiv_by_id))
 
     if title:
-        sem = choose_best_title_match(title, search_semantic_scholar(title, limit=5))
-        append("semantic_scholar", "title", title, sem)
-        oa = choose_best_title_match(title, search_openalex_by_title(title, limit=5))
-        append("openalex", "title", title, oa)
-        cross = choose_best_title_match(title, search_crossref_by_title(title, limit=5))
-        append("crossref", "title", title, cross)
-        arxiv_candidates = safe_fetch_arxiv_entries(
-            search_query=f'ti:"{title}"', max_results=5
+        planned_tasks.append(
+            (
+                "semanticscholar",
+                lambda: (
+                    "semantic_scholar",
+                    "title",
+                    title,
+                    choose_best_title_match(title, search_semantic_scholar(title, limit=5)),
+                    None,
+                ),
+            )
         )
-        arxiv = choose_best_title_match(title, arxiv_candidates)
-        exact_matches = [
-            candidate
-            for candidate in arxiv_candidates
-            if normalize_identity_title(_string_field(candidate, "title"))
-            == normalize_identity_title(title)
-        ]
-        relation = (
-            {
-                "kind": "arxiv_lookup",
-                "match_kind": "title",
-                "match_resolution": "unique_exact",
-            }
-            if arxiv is not None and len(exact_matches) == 1 and arxiv == exact_matches[0]
-            else None
+        planned_tasks.append(
+            (
+                "openalex",
+                lambda: (
+                    "openalex",
+                    "title",
+                    title,
+                    choose_best_title_match(title, search_openalex_by_title(title, limit=5)),
+                    None,
+                ),
+            )
         )
-        append("arxiv", "title", title, arxiv, relation)
+        planned_tasks.append(
+            (
+                "crossref",
+                lambda: (
+                    "crossref",
+                    "title",
+                    title,
+                    choose_best_title_match(title, search_crossref_by_title(title, limit=5)),
+                    None,
+                ),
+            )
+        )
+
+        def _fetch_arxiv_by_title() -> ObservationTuple:
+            arxiv_candidates = safe_fetch_arxiv_entries(
+                search_query=f'ti:"{title}"', max_results=5
+            )
+            arxiv = choose_best_title_match(title, arxiv_candidates)
+            exact_matches = [
+                candidate
+                for candidate in arxiv_candidates
+                if normalize_identity_title(_string_field(candidate, "title"))
+                == normalize_identity_title(title)
+            ]
+            relation = (
+                {
+                    "kind": "arxiv_lookup",
+                    "match_kind": "title",
+                    "match_resolution": "unique_exact",
+                }
+                if arxiv is not None and len(exact_matches) == 1 and arxiv == exact_matches[0]
+                else None
+            )
+            return ("arxiv", "title", title, arxiv, relation)
+
+        planned_tasks.append(("arxiv", _fetch_arxiv_by_title))
+
+    host_buckets: dict[str, list[tuple[int, ProviderTask]]] = {}
+    for slot_index, (host, task) in enumerate(planned_tasks):
+        host_buckets.setdefault(host, []).append((slot_index, task))
+
+    def _run_host_bucket(
+        bucket: list[tuple[int, ProviderTask]],
+    ) -> list[tuple[int, ObservationTuple]]:
+        return [(slot_index, task()) for slot_index, task in bucket]
+
+    slot_results: list[ObservationTuple | None] = [None] * len(planned_tasks)
+    if len(host_buckets) == 1:
+        only_bucket = next(iter(host_buckets.values()))
+        for slot_index, result in _run_host_bucket(only_bucket):
+            slot_results[slot_index] = result
+    elif host_buckets:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, len(host_buckets))
+        ) as executor:
+            futures = [
+                executor.submit(_run_host_bucket, bucket) for bucket in host_buckets.values()
+            ]
+            for future in futures:
+                for slot_index, result in future.result():
+                    slot_results[slot_index] = result
+
+    for result in slot_results:
+        if result is not None:
+            provider, kind, value, candidate, relation = result
+            append(provider, kind, value, candidate, relation)
 
     return observations
 

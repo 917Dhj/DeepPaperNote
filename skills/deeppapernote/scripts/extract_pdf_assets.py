@@ -13,8 +13,11 @@ counted, never written to disk.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
+import math
 import re
+import sys
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -23,16 +26,23 @@ from _identity import require_accepted_fetch_artifact
 from common import (
     default_assets_dir,
     emit,
+    file_sha256,
     fitz,
     maybe_load_json_record,
     normalize_whitespace,
 )
-from pdf_captions import CAPTION_RE, looks_like_data_row, select_caption_blocks
+from pdf_captions import (
+    CAPTION_RE,
+    deserialize_caption_blocks,
+    looks_like_data_row,
+    select_caption_blocks,
+)
 
 try:
-    from PIL import Image  # type: ignore
+    from PIL import Image, ImageDraw  # type: ignore
 except ImportError:  # pragma: no cover
     Image = None
+    ImageDraw = None
 
 
 
@@ -44,6 +54,24 @@ def load_pytesseract():
     except ImportError:
         return None
     return pytesseract
+
+
+_DEFAULT_LOAD_PYTESSERACT = load_pytesseract
+
+
+def _pytesseract_available() -> bool:
+    if load_pytesseract is not _DEFAULT_LOAD_PYTESSERACT:
+        return load_pytesseract() is not None
+    if load_pytesseract.cache_info().currsize:
+        return load_pytesseract() is not None
+    if "pytesseract" in sys.modules:
+        return sys.modules["pytesseract"] is not None
+    spec = importlib.util.find_spec("pytesseract")
+    if spec is None:
+        return False
+    if spec.submodule_search_locations is None:
+        return load_pytesseract() is not None
+    return True
 
 FIGURE_RENDER_DPI = 96
 PAGE_PREVIEW_DPI = 96
@@ -211,6 +239,11 @@ def _classify_visual_quality(
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__ or "extract pdf assets")
     p.add_argument("--input", required=True, help="Successful fetch JSON path or JSON artifact.")
+    p.add_argument(
+        "--source-manifest",
+        default="",
+        help="Optional source manifest JSON path for persisted caption anchors.",
+    )
     p.add_argument("--output", default="", help="Output JSON path.")
     p.add_argument("--assets-dir", default="", help="Optional explicit assets directory.")
     p.add_argument("--max-pages", type=int, default=40, help="Maximum pages to scan.")
@@ -239,28 +272,39 @@ def ocr_page(page, dpi: int) -> str:
     scale = dpi / 72.0
     matrix = fitz.Matrix(scale, scale)
     pix = page.get_pixmap(matrix=matrix, alpha=False)
-    image = Image.open(io.BytesIO(pix.tobytes("png")))
+    mode = {
+        (1, False): "L",
+        (2, True): "LA",
+        (3, False): "RGB",
+        (4, True): "RGBA",
+        (4, False): "CMYK",
+    }.get((pix.n, bool(pix.alpha)))
+    if mode is not None and pix.stride == pix.width * pix.n:
+        image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+    else:
+        image = Image.open(io.BytesIO(pix.tobytes("png")))
     return normalize_whitespace(pytesseract.image_to_string(image))
 
 
-def count_page_images(page) -> int:
+def count_page_images(page, *, layout: PageLayoutCache | None = None) -> int:
     """Count the distinct embedded image objects drawn on a page.
 
     Only the count is kept: it tells figure planning that a page carries a
     visual. The objects themselves are often fragments of one figure, so they
     are never written out; figure crops come from extract_figure_regions.
     """
-    return len({int(info[0]) for info in page.get_images(full=True) if info})
+    images = layout.images if layout is not None else page.get_images(full=True)
+    return len({int(info[0]) for info in images if info})
 
 
 # ---------------------------------------------------------------------------
 # Figure-level extraction: caption-anchored page-render cropping
 # ---------------------------------------------------------------------------
 
-def _collect_xref_rects(page) -> list[tuple[float, float, float, float]]:
-    """Gather the page-level bounding boxes of all embedded images."""
+
+def _collect_xref_rects_from_images(page, images: list) -> list[tuple[float, float, float, float]]:
     rects: list[tuple[float, float, float, float]] = []
-    for img_info in page.get_images(full=True):
+    for img_info in images:
         xref = int(img_info[0])
         try:
             img_rects = page.get_image_rects(xref)
@@ -273,8 +317,7 @@ def _collect_xref_rects(page) -> list[tuple[float, float, float, float]]:
     return rects
 
 
-def _collect_drawing_rects(page) -> list[tuple[float, float, float, float]]:
-    """Gather bounding boxes of vector drawings on the page."""
+def _collect_drawing_rects_uncached(page) -> list[tuple[float, float, float, float]]:
     rects: list[tuple[float, float, float, float]] = []
     clips: list[tuple[int, fitz.Rect]] = []
     try:
@@ -301,33 +344,10 @@ def _collect_drawing_rects(page) -> list[tuple[float, float, float, float]]:
     return rects
 
 
-@lru_cache(maxsize=1)
-def _page_visual_rects(page) -> tuple[tuple[float, float, float, float], ...]:
-    """Return a page's image and drawing boxes; every caption on it reads them."""
-    return tuple(_collect_xref_rects(page) + _collect_drawing_rects(page))
-
-
-def _visual_signal_for_bbox(page, bbox: tuple[float, float, float, float]) -> tuple[int, float]:
-    """Return visual rect count and visual-area ratio inside a crop."""
-    crop_area = _rect_area(bbox)
-    if crop_area <= 0:
-        return 0, 0.0
-    rects = _page_visual_rects(page)
-    count = 0
-    visual_area = 0.0
-    for rect in rects:
-        area = _intersection_area(rect, bbox)
-        if area <= 0:
-            continue
-        count += 1
-        visual_area += area
-    return count, min(1.0, visual_area / crop_area)
-
-
-def _find_body_text_blocks(page) -> list[tuple[float, float, float, float, str]]:
-    """Return bounding boxes of body-text blocks (non-caption) sorted top-to-bottom."""
+def _body_text_blocks_from_blocks(
+    blocks: list[dict],
+) -> list[tuple[float, float, float, float, str]]:
     results: list[tuple[float, float, float, float, str]] = []
-    blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
     for block in blocks:
         if block.get("type") != 0:
             continue
@@ -346,23 +366,13 @@ def _find_body_text_blocks(page) -> list[tuple[float, float, float, float, str]]
     return results
 
 
-def _find_paragraph_blocks(
-    page, *, min_chars: int = 200, exclude_cell_blocks: bool = False
+def _paragraph_blocks_from_blocks(
+    blocks: list[dict],
+    *,
+    min_chars: int = 200,
+    exclude_cell_blocks: bool = False,
 ) -> list[tuple[float, float, float, float, str]]:
-    """Return only large prose blocks that look like running paragraphs.
-
-    PyMuPDF often groups an entire tabular column ("DS-Ulysses 629.9 418.3 ...")
-    into a single text block, so the legacy ``_find_body_text_blocks`` filter
-    catches table cells too aggressively.  For deciding whether we have walked
-    out of a table region we want a stricter notion: only blocks whose total
-    text mass and line count look like real prose count as paragraph blocks.
-
-    ``exclude_cell_blocks`` also drops blocks made mostly of short cells, as a
-    table set as one block is, whatever its cells hold ("O(n · d)", "HED").
-    Table row walks need this; figure bounds keep such blocks as barriers.
-    """
     results: list[tuple[float, float, float, float, str]] = []
-    blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
     for block in blocks:
         if block.get("type") != 0:
             continue
@@ -400,6 +410,268 @@ def _find_paragraph_blocks(
     return results
 
 
+def _text_lines_from_blocks(blocks: list[dict]) -> list[dict]:
+    lines_out: list[dict] = []
+    for block in blocks:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            if not spans:
+                continue
+            text = "".join(s.get("text", "") for s in spans).strip()
+            if not text:
+                continue
+            lines_out.append({"bbox": tuple(line["bbox"]), "text": text})
+    lines_out.sort(key=lambda r: r["bbox"][1])
+    return lines_out
+
+
+def _top_line_keys_from_lines(page, lines: list[dict]) -> dict[str, tuple[float, float]]:
+    band_bottom = page.rect.y0 + page.rect.height * RUNNING_HEADER_SEARCH_RATIO
+    keys: dict[str, tuple[float, float]] = {}
+    for line in lines:
+        if line["bbox"][1] > band_bottom:
+            break
+        key = re.sub(r"[\d\s]+", " ", line["text"]).strip().casefold()
+        # Short keys match table header cells repeated on the next page.
+        if len(key) >= 20:
+            keys[key] = (line["bbox"][1], line["bbox"][3])
+    return keys
+
+
+class PageLayoutCache:
+    """Per-page lazy cache for PyMuPDF layout queries within one extraction pass."""
+
+    def __init__(
+        self,
+        page,
+        *,
+        top_line_keys_cache: dict[int, dict[str, tuple[float, float]]] | None = None,
+    ) -> None:
+        self.page = page
+        self.top_line_keys_cache = top_line_keys_cache
+        self._text_blocks: list[dict] | None = None
+        self._images: list | None = None
+        self._xref_rects: list[tuple[float, float, float, float]] | None = None
+        self._drawing_rects: list[tuple[float, float, float, float]] | None = None
+        self._visual_rects: tuple[tuple[float, float, float, float], ...] | None = None
+        self._inner_image_rects: list[tuple[float, float, float, float]] | None = None
+        self._text_lines: list[dict] | None = None
+        self._rows: list[dict] | None = None
+        self._body_text_blocks: list[tuple[float, float, float, float, str]] | None = None
+        self._paragraph_blocks: dict[
+            tuple[int, bool], list[tuple[float, float, float, float, str]]
+        ] = {}
+        self._top_line_keys: dict[str, tuple[float, float]] | None = None
+        self._repeated_header_bottom: float | None = None
+
+    @property
+    def text_blocks(self) -> list[dict]:
+        if self._text_blocks is None:
+            self._text_blocks = self.page.get_text(
+                "dict", flags=fitz.TEXT_PRESERVE_WHITESPACE
+            )["blocks"]
+        return self._text_blocks
+
+    @property
+    def images(self) -> list:
+        if self._images is None:
+            self._images = self.page.get_images(full=True)
+        return self._images
+
+    @property
+    def xref_rects(self) -> list[tuple[float, float, float, float]]:
+        if self._xref_rects is None:
+            self._xref_rects = _collect_xref_rects_from_images(self.page, self.images)
+        return self._xref_rects
+
+    @property
+    def drawing_rects(self) -> list[tuple[float, float, float, float]]:
+        if self._drawing_rects is None:
+            self._drawing_rects = _collect_drawing_rects_uncached(self.page)
+        return self._drawing_rects
+
+    @property
+    def visual_rects(self) -> tuple[tuple[float, float, float, float], ...]:
+        if self._visual_rects is None:
+            self._visual_rects = tuple(self.xref_rects + self.drawing_rects)
+        return self._visual_rects
+
+    @property
+    def inner_image_rects(self) -> list[tuple[float, float, float, float]]:
+        if self._inner_image_rects is None:
+            page_area = _rect_area(tuple(self.page.rect))
+            self._inner_image_rects = [
+                rect
+                for rect in self.xref_rects
+                if _rect_area(rect) <= page_area * FULL_PAGE_IMAGE_RATIO
+            ]
+        return self._inner_image_rects
+
+    @property
+    def text_lines(self) -> list[dict]:
+        if self._text_lines is None:
+            self._text_lines = _text_lines_from_blocks(self.text_blocks)
+        return self._text_lines
+
+    @property
+    def rows(self) -> list[dict]:
+        if self._rows is None:
+            self._rows = _cluster_lines_into_rows(self.text_lines)
+        return self._rows
+
+    @property
+    def body_text_blocks(self) -> list[tuple[float, float, float, float, str]]:
+        if self._body_text_blocks is None:
+            self._body_text_blocks = _body_text_blocks_from_blocks(self.text_blocks)
+        return self._body_text_blocks
+
+    def paragraph_blocks(
+        self, *, min_chars: int = 200, exclude_cell_blocks: bool = False
+    ) -> list[tuple[float, float, float, float, str]]:
+        key = (min_chars, exclude_cell_blocks)
+        if key not in self._paragraph_blocks:
+            self._paragraph_blocks[key] = _paragraph_blocks_from_blocks(
+                self.text_blocks,
+                min_chars=min_chars,
+                exclude_cell_blocks=exclude_cell_blocks,
+            )
+        return self._paragraph_blocks[key]
+
+    @property
+    def top_line_keys(self) -> dict[str, tuple[float, float]]:
+        if self._top_line_keys is None:
+            page_number = getattr(self.page, "number", None)
+            if (
+                self.top_line_keys_cache is not None
+                and isinstance(page_number, int)
+                and page_number in self.top_line_keys_cache
+            ):
+                self._top_line_keys = self.top_line_keys_cache[page_number]
+            else:
+                self._top_line_keys = _top_line_keys_from_lines(self.page, self.text_lines)
+                if self.top_line_keys_cache is not None and isinstance(page_number, int):
+                    self.top_line_keys_cache[page_number] = self._top_line_keys
+        return self._top_line_keys
+
+    @property
+    def repeated_header_bottom(self) -> float:
+        if self._repeated_header_bottom is None:
+            doc = self.page.parent
+            keys = self.top_line_keys
+            if doc is None or not keys:
+                self._repeated_header_bottom = self.page.rect.y0
+            else:
+                bottom = self.page.rect.y0
+                for offset in (-2, -1, 1, 2):
+                    number = self.page.number + offset
+                    if not 0 <= number < len(doc):
+                        continue
+                    if (
+                        self.top_line_keys_cache is not None
+                        and number in self.top_line_keys_cache
+                    ):
+                        other = self.top_line_keys_cache[number]
+                    else:
+                        other = _top_line_keys(doc[number])
+                        if self.top_line_keys_cache is not None:
+                            self.top_line_keys_cache[number] = other
+                    for key, (y0, y1) in keys.items():
+                        if key in other and abs(other[key][0] - y0) <= 3.0:
+                            bottom = max(bottom, y1)
+                self._repeated_header_bottom = bottom
+        return self._repeated_header_bottom
+
+
+def _collect_xref_rects(
+    page, *, layout: PageLayoutCache | None = None
+) -> list[tuple[float, float, float, float]]:
+    """Gather the page-level bounding boxes of all embedded images."""
+    if layout is not None:
+        return layout.xref_rects
+    return _collect_xref_rects_from_images(page, page.get_images(full=True))
+
+
+def _collect_drawing_rects(
+    page, *, layout: PageLayoutCache | None = None
+) -> list[tuple[float, float, float, float]]:
+    """Gather bounding boxes of vector drawings on the page."""
+    if layout is not None:
+        return layout.drawing_rects
+    return _collect_drawing_rects_uncached(page)
+
+
+def _page_visual_rects(
+    page, *, layout: PageLayoutCache | None = None
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return a page's image and drawing boxes; every caption on it reads them."""
+    if layout is not None:
+        return layout.visual_rects
+    return tuple(_collect_xref_rects(page) + _collect_drawing_rects(page))
+
+
+def _visual_signal_for_bbox(
+    page,
+    bbox: tuple[float, float, float, float],
+    *,
+    layout: PageLayoutCache | None = None,
+) -> tuple[int, float]:
+    """Return visual rect count and visual-area ratio inside a crop."""
+    crop_area = _rect_area(bbox)
+    if crop_area <= 0:
+        return 0, 0.0
+    rects = _page_visual_rects(page, layout=layout)
+    count = 0
+    visual_area = 0.0
+    for rect in rects:
+        area = _intersection_area(rect, bbox)
+        if area <= 0:
+            continue
+        count += 1
+        visual_area += area
+    return count, min(1.0, visual_area / crop_area)
+
+
+def _find_body_text_blocks(
+    page, *, layout: PageLayoutCache | None = None
+) -> list[tuple[float, float, float, float, str]]:
+    """Return bounding boxes of body-text blocks (non-caption) sorted top-to-bottom."""
+    if layout is not None:
+        return layout.body_text_blocks
+    blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    return _body_text_blocks_from_blocks(blocks)
+
+
+def _find_paragraph_blocks(
+    page,
+    *,
+    min_chars: int = 200,
+    exclude_cell_blocks: bool = False,
+    layout: PageLayoutCache | None = None,
+) -> list[tuple[float, float, float, float, str]]:
+    """Return only large prose blocks that look like running paragraphs.
+
+    PyMuPDF often groups an entire tabular column ("DS-Ulysses 629.9 418.3 ...")
+    into a single text block, so the legacy ``_find_body_text_blocks`` filter
+    catches table cells too aggressively.  For deciding whether we have walked
+    out of a table region we want a stricter notion: only blocks whose total
+    text mass and line count look like real prose count as paragraph blocks.
+
+    ``exclude_cell_blocks`` also drops blocks made mostly of short cells, as a
+    table set as one block is, whatever its cells hold ("O(n · d)", "HED").
+    Table row walks need this; figure bounds keep such blocks as barriers.
+    """
+    if layout is not None:
+        return layout.paragraph_blocks(
+            min_chars=min_chars, exclude_cell_blocks=exclude_cell_blocks
+        )
+    blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    return _paragraph_blocks_from_blocks(
+        blocks, min_chars=min_chars, exclude_cell_blocks=exclude_cell_blocks
+    )
+
+
 def _looks_like_table_cells(text: str) -> bool:
     """Heuristic: a row of mixed values, marks, and short labels, not a sentence."""
     tokens = text.split()
@@ -411,8 +683,12 @@ def _looks_like_table_cells(text: str) -> bool:
     return len(words) * 2 < len(tokens)
 
 
-def _inner_image_rects(page) -> list[tuple[float, float, float, float]]:
+def _inner_image_rects(
+    page, *, layout: PageLayoutCache | None = None
+) -> list[tuple[float, float, float, float]]:
     """Return embedded figures, leaving out the full-page image of a scanned page."""
+    if layout is not None:
+        return layout.inner_image_rects
     page_area = _rect_area(tuple(page.rect))
     return [
         rect
@@ -425,11 +701,17 @@ def _count_paragraph_text_chars_in_bbox(
     page,
     bbox: tuple[float, float, float, float],
     caption_bbox: tuple[float, float, float, float],
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> int:
     """Count prose-like text intersecting a crop, excluding the caption area."""
     chars = 0
-    images = _inner_image_rects(page)
-    blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    images = _inner_image_rects(page, layout=layout)
+    blocks = (
+        layout.text_blocks
+        if layout is not None
+        else page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    )
     for block in blocks:
         if block.get("type") != 0:
             continue
@@ -502,12 +784,15 @@ def _quality_signals_for_crop(
     *,
     table_body_rows: int,
     caption_anchors: list[dict] | None = None,
+    layout: PageLayoutCache | None = None,
 ) -> dict:
     page_area = _rect_area((page_rect.x0, page_rect.y0, page_rect.x1, page_rect.y1))
     page_coverage_ratio = _rect_area(bbox) / page_area if page_area > 0 else 0.0
-    visual_rect_count, visual_body_ratio = _visual_signal_for_bbox(page, bbox)
+    visual_rect_count, visual_body_ratio = _visual_signal_for_bbox(page, bbox, layout=layout)
     caption_bbox = tuple(caption_anchor["bbox"])
-    paragraph_text_chars = _count_paragraph_text_chars_in_bbox(page, bbox, caption_bbox)
+    paragraph_text_chars = _count_paragraph_text_chars_in_bbox(
+        page, bbox, caption_bbox, layout=layout
+    )
     caption_text_chars = len(normalize_whitespace(str(caption_anchor.get("line_text", ""))))
     other_caption_labels = _other_caption_labels_for_crop(caption_anchors or [], caption_anchor, bbox)
     return _classify_visual_quality(
@@ -540,21 +825,18 @@ def _running_header_bottom(page) -> float:
     return page.rect.y0 + page.rect.height * RUNNING_HEADER_RATIO
 
 
-def _top_line_keys(page) -> dict[str, tuple[float, float]]:
+def _top_line_keys(
+    page, *, layout: PageLayoutCache | None = None
+) -> dict[str, tuple[float, float]]:
     """Map each long line in the page's top band, digits removed, to its y span."""
-    band_bottom = page.rect.y0 + page.rect.height * RUNNING_HEADER_SEARCH_RATIO
-    keys: dict[str, tuple[float, float]] = {}
-    for line in _collect_text_lines(page):
-        if line["bbox"][1] > band_bottom:
-            break
-        key = re.sub(r"[\d\s]+", " ", line["text"]).strip().casefold()
-        # Short keys match table header cells repeated on the next page.
-        if len(key) >= 20:
-            keys[key] = (line["bbox"][1], line["bbox"][3])
-    return keys
+    if layout is not None:
+        return layout.top_line_keys
+    return _top_line_keys_from_lines(page, _collect_text_lines(page))
 
 
-def _repeated_running_header_bottom(page) -> float:
+def _repeated_running_header_bottom(
+    page, *, layout: PageLayoutCache | None = None
+) -> float:
     """Return the bottom of a top-of-page line repeated on a nearby page.
 
     Running headers sit lower than ``_running_header_bottom`` in some
@@ -562,6 +844,8 @@ def _repeated_running_header_bottom(page) -> float:
     nearby page is a header there too. Odd and even pages may carry different
     headers, so pages two away count.
     """
+    if layout is not None:
+        return layout.repeated_header_bottom
     doc = page.parent
     keys = _top_line_keys(page)
     if doc is None or not keys:
@@ -585,12 +869,13 @@ def _grow_bbox_over_figure_labels(
     upper_bound: float,
     lower_bound: float,
     x_range: tuple[float, float] | None = None,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float]:
     """Extend a visual bbox over short nearby text such as axis labels."""
-    paragraph_blocks = _find_paragraph_blocks(page)
+    paragraph_blocks = _find_paragraph_blocks(page, layout=layout)
     header_bottom = _running_header_bottom(page)
     labels = []
-    for line in _collect_text_lines(page):
+    for line in _collect_text_lines(page, layout=layout):
         text = normalize_whitespace(str(line.get("text", "")))
         bb = tuple(line.get("bbox", ()))
         if not (
@@ -663,6 +948,8 @@ def _next_column_occupants(
     rects: list[tuple[float, float, float, float]],
     caption_anchor: dict,
     caption_anchors: list[dict],
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> list[tuple[float, ...]]:
     """Return prose and other captions beside a figure's visuals.
 
@@ -675,7 +962,7 @@ def _next_column_occupants(
     min_prose_width = page.rect.width * 0.3
     occupants = [
         block[:4]
-        for block in _find_paragraph_blocks(page)
+        for block in _find_paragraph_blocks(page, layout=layout)
         if block[2] - block[0] >= min_prose_width
     ]
     occupants += [a["bbox"] for a in caption_anchors if a["bbox"] != caption_anchor["bbox"]]
@@ -713,7 +1000,13 @@ def _is_framed(box: tuple[float, ...], visuals: list[tuple[float, float, float, 
     )
 
 
-def _figure_ceiling(page, caption_anchor: dict, prev_anchor: dict | None) -> float:
+def _figure_ceiling(
+    page,
+    caption_anchor: dict,
+    prev_anchor: dict | None,
+    *,
+    layout: PageLayoutCache | None = None,
+) -> float:
     """Return the highest y a figure can reach: the previous caption or its column's prose."""
     ceiling = prev_anchor["bbox"][3] + 2.0 if prev_anchor is not None else 0.0
     cap_x0, cap_y0, cap_x1, _ = caption_anchor["bbox"]
@@ -723,12 +1016,12 @@ def _figure_ceiling(page, caption_anchor: dict, prev_anchor: dict | None) -> flo
     min_prose_width = page.rect.width * 0.3
     prose = [
         block
-        for block in _find_paragraph_blocks(page)
+        for block in _find_paragraph_blocks(page, layout=layout)
         if block[3] <= cap_y0
         and block[2] - block[0] >= min_prose_width
         and ((block[0] + block[2]) / 2.0 < middle) == (cap_x1 <= middle)
     ]
-    visuals = _page_visual_rects(page)
+    visuals = _page_visual_rects(page, layout=layout)
     if not prose or not visuals:
         return ceiling
     # Text inside a frame belongs to the figure drawn around it.
@@ -740,17 +1033,21 @@ def _visuals_above_caption(
     caption_anchor: dict,
     prev_anchor: dict | None,
     caption_anchors: list[dict],
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> list[tuple[float, float, float, float]]:
     caption_y_top = caption_anchor["bbox"][1]
-    upper_bound = _figure_ceiling(page, caption_anchor, prev_anchor)
+    upper_bound = _figure_ceiling(page, caption_anchor, prev_anchor, layout=layout)
     relevant: list[tuple[float, float, float, float]] = []
-    for r in _page_visual_rects(page):
+    for r in _page_visual_rects(page, layout=layout):
         ry_mid = (r[1] + r[3]) / 2.0
         if upper_bound <= ry_mid <= caption_y_top + 5:
             clipped_y1 = min(r[3], caption_y_top - 2.0)
             if clipped_y1 > r[1]:
                 relevant.append((r[0], r[1], r[2], clipped_y1))
-    if relevant and _next_column_occupants(page, relevant, caption_anchor, caption_anchors):
+    if relevant and _next_column_occupants(
+        page, relevant, caption_anchor, caption_anchors, layout=layout
+    ):
         return [rect for rect in relevant if not _is_beside_caption(rect, caption_anchor, page.rect)]
     return relevant
 
@@ -761,6 +1058,8 @@ def _estimate_figure_bbox_above_caption(
     prev_anchor: dict | None,
     page_rect,
     caption_anchors: list[dict] | None = None,
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float] | None:
     """Estimate the bounding box of the figure that lives ABOVE its caption.
 
@@ -773,9 +1072,11 @@ def _estimate_figure_bbox_above_caption(
        the nearest body-text block above and the caption.
     """
     caption_y_top = caption_anchor["bbox"][1]
-    upper_bound = _figure_ceiling(page, caption_anchor, prev_anchor)
+    upper_bound = _figure_ceiling(page, caption_anchor, prev_anchor, layout=layout)
 
-    relevant = _visuals_above_caption(page, caption_anchor, prev_anchor, caption_anchors or [])
+    relevant = _visuals_above_caption(
+        page, caption_anchor, prev_anchor, caption_anchors or [], layout=layout
+    )
 
     if relevant:
         active_bbox = (
@@ -784,7 +1085,9 @@ def _estimate_figure_bbox_above_caption(
             max(r[2] for r in relevant),
             max(r[3] for r in relevant),
         )
-        occupants = _next_column_occupants(page, relevant, caption_anchor, caption_anchors or [])
+        occupants = _next_column_occupants(
+            page, relevant, caption_anchor, caption_anchors or [], layout=layout
+        )
         x_range = None
         if occupants:
             x_range = _column_x_range(active_bbox, caption_anchor, occupants, page_rect)
@@ -794,9 +1097,10 @@ def _estimate_figure_bbox_above_caption(
             upper_bound=upper_bound,
             lower_bound=caption_y_top,
             x_range=x_range,
+            layout=layout,
         )
     else:
-        body_blocks = _find_body_text_blocks(page)
+        body_blocks = _find_body_text_blocks(page, layout=layout)
         nearest_above_y = upper_bound
         for bb in body_blocks:
             if bb[3] < caption_y_top - 5 and bb[3] > nearest_above_y:
@@ -825,6 +1129,8 @@ def _estimate_figure_bbox_below_caption(
     caption_anchor: dict,
     caption_anchors: list[dict],
     page_rect,
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float] | None:
     """Estimate the figure printed under its caption, as journals such as JMIR set it.
 
@@ -843,12 +1149,12 @@ def _estimate_figure_bbox_below_caption(
         for a in caption_anchors
         if a["bbox"] != caption_anchor["bbox"] and a["bbox"][1] >= cap_y1 and in_column(a["bbox"])
     ]
-    prose = [b for b in _find_paragraph_blocks(page) if b[1] >= cap_y1 and in_column(b)]
+    prose = [b for b in _find_paragraph_blocks(page, layout=layout) if b[1] >= cap_y1 and in_column(b)]
     lower_bound = min([page_rect.y1, *(box[1] for box in below + prose)])
     visuals = sorted(
         (
             r
-            for r in _page_visual_rects(page)
+            for r in _page_visual_rects(page, layout=layout)
             if r[1] >= cap_y1 - 2.0 and r[3] <= lower_bound + 2.0 and in_column(r)
         ),
         key=lambda r: r[1],
@@ -864,7 +1170,7 @@ def _estimate_figure_bbox_below_caption(
         return None
 
     bbox = _grow_bbox_over_figure_labels(
-        page, (x0, top, x1, bottom), upper_bound=cap_y1, lower_bound=lower_bound
+        page, (x0, top, x1, bottom), upper_bound=cap_y1, lower_bound=lower_bound, layout=layout
     )
     bbox = _clip_to_page(bbox, page_rect, padding=2.0)
     bbox = (bbox[0], max(bbox[1], cap_y1 + 1.0), bbox[2], bbox[3])
@@ -878,6 +1184,8 @@ def _estimate_figure_bbox_beside_caption(
     caption_anchor: dict,
     caption_anchors: list[dict],
     page_rect,
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float] | None:
     """Estimate the figure set in the column next to its caption.
 
@@ -886,14 +1194,16 @@ def _estimate_figure_bbox_beside_caption(
     caption of its own.
     """
     cap_x0, cap_y0, cap_x1, cap_y1 = caption_anchor["bbox"]
-    rects = _page_visual_rects(page)
+    rects = _page_visual_rects(page, layout=layout)
     if any(r[3] <= cap_y0 + 5.0 and r[0] < cap_x1 and r[2] > cap_x0 for r in rects):
         return None
 
     best: tuple[float, float, float, float] | None = None
     for x_range in ((page_rect.x0, cap_x0 + 2.0), (cap_x1 - 2.0, page_rect.x1)):
         column = [r for r in rects if r[0] >= x_range[0] and r[2] <= x_range[1]]
-        candidate = _figure_bbox_in_column(page, column, x_range, caption_anchor, caption_anchors)
+        candidate = _figure_bbox_in_column(
+            page, column, x_range, caption_anchor, caption_anchors, layout=layout
+        )
         if candidate is not None and (best is None or _rect_area(candidate) > _rect_area(best)):
             best = candidate
     if best is None:
@@ -911,10 +1221,16 @@ def _figure_bbox_in_column(
     x_range: tuple[float, float],
     caption_anchor: dict,
     caption_anchors: list[dict],
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float] | None:
     """Join the visuals aligned with a caption, stopping at prose and other captions."""
     cap_y0, cap_y1 = caption_anchor["bbox"][1], caption_anchor["bbox"][3]
-    prose = [b for b in _find_paragraph_blocks(page) if b[0] >= x_range[0] and b[2] <= x_range[1]]
+    prose = [
+        b
+        for b in _find_paragraph_blocks(page, layout=layout)
+        if b[0] >= x_range[0] and b[2] <= x_range[1]
+    ]
     upper_bound = max((b[3] for b in prose if b[3] <= cap_y0), default=0.0)
     lower_bound = min((b[1] for b in prose if b[1] >= cap_y0), default=page.rect.y1)
     visuals = [r for r in column if r[1] >= upper_bound and r[3] <= lower_bound]
@@ -944,31 +1260,23 @@ def _figure_bbox_in_column(
         upper_bound=max(upper_bound, min(top, cap_y0) - 4.0),
         lower_bound=lower_bound,
         x_range=x_range,
+        layout=layout,
     )
 
 
-def _collect_text_lines(page) -> list[dict]:
+def _collect_text_lines(
+    page, *, layout: PageLayoutCache | None = None
+) -> list[dict]:
     """Return per-line records sorted top-to-bottom.
 
     Each record::
 
         {"bbox": (x0, y0, x1, y1), "text": str}
     """
-    lines_out: list[dict] = []
+    if layout is not None:
+        return layout.text_lines
     blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
-    for block in blocks:
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            spans = line.get("spans", [])
-            if not spans:
-                continue
-            text = "".join(s.get("text", "") for s in spans).strip()
-            if not text:
-                continue
-            lines_out.append({"bbox": tuple(line["bbox"]), "text": text})
-    lines_out.sort(key=lambda r: r["bbox"][1])
-    return lines_out
+    return _text_lines_from_blocks(blocks)
 
 
 def _cluster_lines_into_rows(
@@ -1218,6 +1526,7 @@ def _finalize_table_bbox(
     page_rect,
     *,
     direction: str,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float] | None:
     if not extra_rects:
         return None
@@ -1228,11 +1537,11 @@ def _finalize_table_bbox(
     y1 = max(b[3] for b in accepted)
     initial_x0 = min(b[0] for b in accepted)
     initial_x1 = max(b[2] for b in accepted)
-    for r in _collect_drawing_rects(page):
+    for r in _collect_drawing_rects(page, layout=layout):
         ry_mid = (r[1] + r[3]) / 2.0
         if _rect_belongs_to_table(r, ry_mid, (initial_x0, y0, initial_x1, y1)):
             accepted.append(r)
-    for r in _collect_xref_rects(page):
+    for r in _collect_xref_rects(page, layout=layout):
         ry_mid = (r[1] + r[3]) / 2.0
         if _rect_belongs_to_table(r, ry_mid, (initial_x0, y0, initial_x1, y1)):
             accepted.append(r)
@@ -1260,8 +1569,12 @@ def _estimate_table_bbox(
     prev_anchor: dict | None,
     next_anchor: dict | None,
     page_rect,
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[float, float, float, float] | None:
-    result = _estimate_table_bbox_with_rows(page, caption_anchor, prev_anchor, next_anchor, page_rect)
+    result = _estimate_table_bbox_with_rows(
+        page, caption_anchor, prev_anchor, next_anchor, page_rect, layout=layout
+    )
     return result[0] if result is not None else None
 
 
@@ -1357,6 +1670,8 @@ def _estimate_table_bbox_with_rows(
     next_anchor: dict | None,
     page_rect,
     page_anchors: list[dict] | None = None,
+    *,
+    layout: PageLayoutCache | None = None,
 ) -> tuple[tuple[float, float, float, float], int] | None:
     r"""Estimate the bounding box of a table.
 
@@ -1379,7 +1694,9 @@ def _estimate_table_bbox_with_rows(
     """
     caption_y1 = caption_anchor["bbox"][3]
 
-    upper_bound = max(page_rect.y0, _repeated_running_header_bottom(page) + 1.0)
+    upper_bound = max(
+        page_rect.y0, _repeated_running_header_bottom(page, layout=layout) + 1.0
+    )
     if prev_anchor is not None:
         upper_bound = max(upper_bound, prev_anchor["bbox"][3] + 2.0)
 
@@ -1388,13 +1705,14 @@ def _estimate_table_bbox_with_rows(
         lower_bound = max(caption_y1 + 1.0, next_anchor["bbox"][1] - 2.0)
         if next_anchor["kind"] == "figure":
             # Tick labels of the figure below read like table rows.
-            visuals = _visuals_above_caption(page, next_anchor, caption_anchor, page_anchors or [])
+            visuals = _visuals_above_caption(
+                page, next_anchor, caption_anchor, page_anchors or [], layout=layout
+            )
             if visuals:
                 lower_bound = max(caption_y1 + 1.0, min(rect[1] for rect in visuals) - 2.0)
 
-    text_lines = _collect_text_lines(page)
-    rows = _cluster_lines_into_rows(text_lines)
-    paragraph_blocks = _find_paragraph_blocks(page, exclude_cell_blocks=True)
+    rows = layout.rows if layout is not None else _cluster_lines_into_rows(_collect_text_lines(page))
+    paragraph_blocks = _find_paragraph_blocks(page, exclude_cell_blocks=True, layout=layout)
 
     down_lines, down_data = _grow_table_region(
         page,
@@ -1443,6 +1761,7 @@ def _estimate_table_bbox_with_rows(
         chosen,
         page_rect,
         direction=direction,
+        layout=layout,
     )
     if bbox is None:
         return None
@@ -1458,8 +1777,70 @@ def _render_crop(page, bbox: tuple[float, float, float, float], dpi: int) -> byt
     return pix.tobytes("png")
 
 
-def _render_grid_preview(page, dpi: int) -> bytes:
+def _render_page_image(page, dpi: int):
+    """Render a full page once into an RGB PIL image at the requested DPI."""
+    scale = dpi / 72.0
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    if pix.n != 3 or pix.alpha:
+        pix = fitz.Pixmap(fitz.csRGB, pix)
+    if pix.stride == pix.width * 3:
+        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    return Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+
+
+def _crop_from_page_image(
+    page_image,
+    page_rect,
+    bbox: tuple[float, float, float, float],
+    dpi: int,
+) -> bytes:
+    """Slice a figure/table bbox out of an already-rendered RGB page image."""
+    scale = dpi / 72.0
+    width, height = page_image.size
+    left = max(0, min(width - 1, math.floor((bbox[0] - page_rect.x0) * scale)))
+    top = max(0, min(height - 1, math.floor((bbox[1] - page_rect.y0) * scale)))
+    right = max(left + 1, min(width, math.ceil((bbox[2] - page_rect.x0) * scale)))
+    bottom = max(top + 1, min(height, math.ceil((bbox[3] - page_rect.y0) * scale)))
+    cropped = page_image.crop((left, top, right, bottom))
+    buffer = io.BytesIO()
+    cropped.save(buffer, format="PNG", compress_level=1)
+    return buffer.getvalue()
+
+
+def _render_grid_preview(page, dpi: int, *, page_image=None) -> bytes:
     """Render a whole page with a 10% grid, so a page-normalized bbox can be read off it."""
+    if Image is not None and ImageDraw is not None:
+        base_image = (
+            page_image.copy() if page_image is not None else _render_page_image(page, dpi)
+        )
+        if base_image.mode != "RGB":
+            base_image = base_image.convert("RGB")
+        draw = ImageDraw.Draw(base_image, "RGBA")
+        width, height = base_image.size
+        line_rgba = (
+            int(GRID_COLOR[0] * 255),
+            int(GRID_COLOR[1] * 255),
+            int(GRID_COLOR[2] * 255),
+            int(GRID_LINE_STYLE["stroke_opacity"] * 255),
+        )
+        text_rgba = (
+            int(GRID_COLOR[0] * 255),
+            int(GRID_COLOR[1] * 255),
+            int(GRID_COLOR[2] * 255),
+            255,
+        )
+        for step in range(1, 10):
+            x = int(width * step / 10)
+            y = int(height * step / 10)
+            draw.line([(x, 0), (x, height)], fill=line_rgba, width=1)
+            draw.line([(0, y), (width, y)], fill=line_rgba, width=1)
+            label = f"0.{step}"
+            draw.text((x + 2, 2), label, fill=text_rgba)
+            draw.text((2, max(0, y - 10)), label, fill=text_rgba)
+        buffer = io.BytesIO()
+        base_image.save(buffer, format="PNG", compress_level=1)
+        return buffer.getvalue()
+
     pixmap = page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), alpha=False)
     canvas = fitz.open()
     try:
@@ -1549,7 +1930,14 @@ def _table_caption_block(
 
 
 def extract_figure_regions(
-    page, page_number: int, images_dir: Path, anchors: list[dict], *, dpi: int = FIGURE_RENDER_DPI
+    page,
+    page_number: int,
+    images_dir: Path,
+    anchors: list[dict],
+    *,
+    dpi: int = FIGURE_RENDER_DPI,
+    layout: PageLayoutCache | None = None,
+    page_image=None,
 ) -> list[dict]:
     """Crop the visual region belonging to each selected caption anchor."""
     if fitz is None:
@@ -1558,6 +1946,7 @@ def extract_figure_regions(
     if not anchors:
         return []
 
+    layout = layout or PageLayoutCache(page)
     page_rect = page.rect
     assets: list[dict] = []
     used_filenames: set[str] = set()
@@ -1587,7 +1976,7 @@ def extract_figure_regions(
                 next(index for index, other in enumerate(column_anchors) if other is anchor),
             )
             table_result = _estimate_table_bbox_with_rows(
-                page, caption_block, table_prev, table_next, page_rect, anchors
+                page, caption_block, table_prev, table_next, page_rect, anchors, layout=layout
             )
             if table_result is not None:
                 bbox, table_body_rows = table_result
@@ -1597,18 +1986,26 @@ def extract_figure_regions(
                 # Fall back to the figure-shape estimator in case the table is
                 # actually rendered as an embedded image.
                 bbox = _estimate_figure_bbox_above_caption(
-                    page, caption_block, table_prev, page_rect, anchors
+                    page, caption_block, table_prev, page_rect, anchors, layout=layout
                 )
         else:
-            bbox = _estimate_figure_bbox_beside_caption(page, anchor, anchors, page_rect)
-            if bbox is None and not _visuals_above_caption(page, anchor, prev_anchor, anchors):
-                bbox = _estimate_figure_bbox_below_caption(page, anchor, anchors, page_rect)
-            if bbox is None:
-                bbox = _estimate_figure_bbox_above_caption(
-                    page, anchor, prev_anchor, page_rect, anchors
+            bbox = _estimate_figure_bbox_beside_caption(
+                page, anchor, anchors, page_rect, layout=layout
+            )
+            if bbox is None and not _visuals_above_caption(
+                page, anchor, prev_anchor, anchors, layout=layout
+            ):
+                bbox = _estimate_figure_bbox_below_caption(
+                    page, anchor, anchors, page_rect, layout=layout
                 )
             if bbox is None:
-                bbox = _estimate_table_bbox(page, anchor, prev_anchor, next_anchor, page_rect)
+                bbox = _estimate_figure_bbox_above_caption(
+                    page, anchor, prev_anchor, page_rect, anchors, layout=layout
+                )
+            if bbox is None:
+                bbox = _estimate_table_bbox(
+                    page, anchor, prev_anchor, next_anchor, page_rect, layout=layout
+                )
 
         if bbox is None:
             continue
@@ -1618,7 +2015,10 @@ def extract_figure_regions(
         output_path = images_dir / filename
 
         try:
-            png_bytes = _render_crop(page, bbox, dpi)
+            if page_image is not None and dpi == PAGE_PREVIEW_DPI:
+                png_bytes = _crop_from_page_image(page_image, page_rect, bbox, dpi)
+            else:
+                png_bytes = _render_crop(page, bbox, dpi)
         except Exception:
             continue
 
@@ -1634,6 +2034,7 @@ def extract_figure_regions(
             page_rect,
             table_body_rows=table_body_rows,
             caption_anchors=anchors,
+            layout=layout,
         )
 
         assets.append(
@@ -1657,6 +2058,32 @@ def extract_figure_regions(
     return assets
 
 
+def _load_persisted_caption_anchors(
+    source_manifest_arg: str,
+    *,
+    expected_sha256: str,
+    total_pages: int,
+) -> dict[int, list[dict]] | None:
+    if not source_manifest_arg or not expected_sha256:
+        return None
+    try:
+        manifest = maybe_load_json_record(source_manifest_arg)
+    except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    manifest_sha256 = normalize_whitespace(str(manifest.get("source_sha256", "")))
+    if not manifest_sha256 or manifest_sha256 != expected_sha256:
+        return None
+    pdf_info = manifest.get("pdf")
+    if not isinstance(pdf_info, dict):
+        return None
+    manifest_pages = pdf_info.get("total_pages")
+    if isinstance(manifest_pages, bool) or manifest_pages != total_pages:
+        return None
+    return deserialize_caption_blocks(manifest.get("caption_anchors"), total_pages=total_pages)
+
+
 def main() -> None:
     args = parser().parse_args()
     record = ensure_record(args.input)
@@ -1671,6 +2098,7 @@ def main() -> None:
     if fitz is None:
         raise SystemExit("extract_pdf_assets.py requires PyMuPDF (`fitz`).")
 
+    resolved_pdf_path = pdf_path.resolve()
     asset_root = Path(args.assets_dir).expanduser().resolve() if args.assets_dir else default_assets_dir(record)
     images_dir = asset_root / "images"
     previews_dir = asset_root / "page_previews"
@@ -1678,14 +2106,24 @@ def main() -> None:
 
     figure_dpi = args.figure_dpi
 
-    doc = fitz.open(pdf_path.resolve())
+    doc = fitz.open(resolved_pdf_path)
     page_records: list[dict] = []
     figure_assets: list[dict] = []
     asset_coverage: dict = {}
+    top_line_keys_cache: dict[int, dict[str, tuple[float, float]]] = {}
     try:
         total_pages = len(doc)
         page_limit = min(total_pages, args.max_pages)
-        caption_anchors = select_caption_blocks(doc)
+        caption_anchors = None
+        if args.source_manifest:
+            expected_sha256 = file_sha256(resolved_pdf_path)
+            caption_anchors = _load_persisted_caption_anchors(
+                args.source_manifest,
+                expected_sha256=expected_sha256,
+                total_pages=total_pages,
+            )
+        if caption_anchors is None:
+            caption_anchors = select_caption_blocks(doc)
         asset_coverage = {
             "total_pages": total_pages,
             "asset_max_pages": args.max_pages,
@@ -1703,13 +2141,29 @@ def main() -> None:
                 ocr_text = ocr_page(page, args.ocr_dpi)
                 if ocr_text:
                     extraction_method = "ocr"
-            image_count = count_page_images(page)
+            page_anchors = caption_anchors[page_number]
+            layout = (
+                PageLayoutCache(page, top_line_keys_cache=top_line_keys_cache)
+                if page_anchors
+                else None
+            )
+            image_count = count_page_images(page, layout=layout)
+            page_image = _render_page_image(page, PAGE_PREVIEW_DPI) if Image is not None else None
 
             page_figures = extract_figure_regions(
-                page, page_number, images_dir, caption_anchors[page_number], dpi=figure_dpi
+                page,
+                page_number,
+                images_dir,
+                page_anchors,
+                dpi=figure_dpi,
+                layout=layout,
+                page_image=page_image if figure_dpi == PAGE_PREVIEW_DPI else None,
             )
             preview_path = previews_dir / f"page_{page_number:03d}.png"
-            save_image_bytes(preview_path, _render_grid_preview(page, PAGE_PREVIEW_DPI))
+            save_image_bytes(
+                preview_path,
+                _render_grid_preview(page, PAGE_PREVIEW_DPI, page_image=page_image),
+            )
             page_preview_path = str(preview_path)
             for figure in page_figures:
                 figure["page_preview_path"] = page_preview_path
@@ -1735,13 +2189,13 @@ def main() -> None:
         "status": "ok",
         "script": "extract_pdf_assets.py",
         "paper_id": record.get("paper_id", ""),
-        "pdf_path": str(pdf_path.resolve()),
+        "pdf_path": str(resolved_pdf_path),
         "asset_root": str(asset_root),
         "images_dir": str(images_dir),
         "page_assets": page_records,
         "figure_assets": figure_assets,
         "asset_coverage": asset_coverage,
-        "ocr_available": bool(load_pytesseract() and Image),
+        "ocr_available": bool(_pytesseract_available() and Image),
     }
     emit(payload, args.output)
 

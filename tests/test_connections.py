@@ -619,3 +619,76 @@ def test_workspace_save_refuses_any_generated_link(tmp_path: Path, monkeypatch) 
     )
     assert result.returncode != 0
     assert "workspace" in (result.stderr + result.stdout).lower()
+
+
+# --- Wave 2A regression tests ------------------------------------------------
+
+
+def test_related_preserves_overlapping_multi_word_matches_and_boundaries(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    write_note(
+        root,
+        "AI/Overlap",
+        "Overlap.zh-CN",
+        "methods: [deep neural network, neural network architecture]\ndatasets: []\ntasks: []\n",
+        "Overlap Paper",
+    )
+    write_note(
+        root,
+        "AI/PluralMiss",
+        "PluralMiss.zh-CN",
+        "methods: [deep neural network, graph attention]\ndatasets: []\ntasks: []\n",
+        "Plural Miss Paper",
+    )
+    body = "We design a deep neural network architecture with graph attentions."
+    result = vault_connections.connection_candidates(
+        config(root), [], body, "zh-CN", own_directory=None
+    )
+    related = {item["target"]: item for item in result["related"]}
+    assert "Overlap.zh-CN" in related
+    assert related["Overlap.zh-CN"]["matched_values"]["methods"] == [
+        "deep neural network",
+        "neural network architecture",
+    ]
+    # "graph attention" must not match "graph attentions" (word boundary preserved),
+    # leaving PluralMiss with only 1 method match -> not related.
+    assert "PluralMiss.zh-CN" not in related
+
+
+def test_read_note_truncates_at_8192_chars_with_bom_and_crlf(tmp_path: Path) -> None:
+    note_path = tmp_path / "Large.zh-CN.md"
+    fm = "---\r\ndoi: 10.1000/large.note\r\nmethods: [sparse attention]\r\n---\r\n\r\n"
+    pad = "a\r\n" * 5000  # > 8192 chars after CRLF -> LF normalization
+    content = "\ufeff" + fm + pad + "# Heading Beyond 8192\r\n"
+    note_path.write_bytes(content.encode("utf-8"))
+
+    parsed = vault_connections._read_note(note_path)
+    assert parsed is not None
+    assert parsed["dois"] == {"10.1000/large.note"}
+    assert parsed["methods"] == ["sparse attention"]
+    assert parsed["title"] == ""
+
+    near_path = tmp_path / "Near.zh-CN.md"
+    near_path.write_bytes(("\ufeff" + fm + "# Near Title\r\n" + pad).encode("utf-8"))
+    parsed_near = vault_connections._read_note(near_path)
+    assert parsed_near is not None
+    assert parsed_near["title"] == "Near Title"
+
+
+def test_unresolved_wikilinks_prunes_dotfiles_but_keeps_explicit_image_links(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    (root / ".obsidian").mkdir(parents=True)
+    (root / ".obsidian" / "Hidden.md").write_text("# Hidden\n", encoding="utf-8")
+    (root / ".git").mkdir(parents=True)
+    (root / ".git" / "CommitNote.md").write_text("# Commit\n", encoding="utf-8")
+    paper_dir = root / "Papers" / "AI" / "Demo"
+    (paper_dir / "images").mkdir(parents=True)
+    (paper_dir / "Demo.zh-CN.md").write_text("# Demo\n", encoding="utf-8")
+    (paper_dir / "images" / "diagram.png").write_bytes(b"PNG")
+
+    assert vault_connections.unresolved_wikilinks(
+        "[[Demo.zh-CN]] [[Hidden]] [[CommitNote]]", root
+    ) == ["Hidden", "CommitNote"]
+    assert vault_connections.unresolved_wikilinks(
+        "[[Demo.zh-CN]] [[images/diagram.png]] [[diagram.png]]", root
+    ) == []

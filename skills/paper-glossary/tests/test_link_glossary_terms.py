@@ -1566,3 +1566,97 @@ def test_user_moved_my_notes_protects_from_its_own_heading(tmp_path: Path) -> No
 
     assert "ReAct 是我关心的" in article.read_text(encoding="utf-8")
     assert "[[ReAct]]" not in article.read_text(encoding="utf-8")
+
+
+def test_bisect_offset_and_overlap_match_linear_reference() -> None:
+    from link_glossary_terms import _merge_spans, _offset_in_spans, _overlaps
+
+    def linear_offset(offset: int, spans: list[tuple[int, int]]) -> bool:
+        for start, end in spans:
+            if offset < start:
+                return False
+            if offset < end:
+                return True
+        return False
+
+    def linear_overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+        return any(start < p_end and end > p_start for p_start, p_end in spans)
+
+    span_sets = [
+        [],
+        [(0, 5)],
+        [(5, 10), (15, 20), (20, 25), (30, 31)],
+        [(2, 4), (4, 6), (10, 12), (18, 22), (25, 30)],
+    ]
+    for raw_spans in span_sets:
+        merged = _merge_spans(raw_spans)
+        for offset in range(-1, 35):
+            assert _offset_in_spans(offset, merged) == linear_offset(offset, merged)
+        for start in range(-1, 34):
+            for end in range(start, 35):
+                assert _overlaps(start, end, merged) == linear_overlaps(start, end, merged)
+
+
+def test_planned_span_bisect_and_inline_code_priority_parity(tmp_path: Path) -> None:
+    article = tmp_path / "Paper.md"
+    original = (
+        "Alpha Beta appears first. Then `Alpha` is in code, and Alpha appears in prose. "
+        "`Beta` is earlier than Beta.\n"
+    )
+    article.write_text(original, encoding="utf-8")
+
+    result = link_article_terms(
+        article,
+        [
+            {"link_stem": "Alpha Beta", "forms": ["Alpha Beta"]},
+            {"link_stem": "Alpha", "forms": ["Alpha"]},
+            {"link_stem": "Beta", "forms": ["Beta"]},
+        ],
+        digest(article),
+    )
+
+    assert result["summary"] == {"linked": 3, "already_linked": 0, "not_found": 0}
+    updated = article.read_text(encoding="utf-8")
+    assert updated == (
+        "[[Alpha Beta]] appears first. Then [[Alpha]] is in code, and Alpha appears in prose. "
+        "[[Beta]] is earlier than Beta.\n"
+    )
+
+
+def test_unicode_re_ignorecase_prefilter_and_code_lookup_parity(tmp_path: Path) -> None:
+    article = tmp_path / "Paper.md"
+    original = (
+        "Turkish \u0130ndex and dotless \u0131nput, unit \u212aelvin, "
+        "long \u017fpan, sharp \u00df and code `\u00df` and `\u0130tem`.\n"
+    )
+    article.write_text(original, encoding="utf-8")
+
+    result = link_article_terms(
+        article,
+        [
+            {"link_stem": "Index", "forms": ["index"]},
+            {"link_stem": "Input", "forms": ["input"]},
+            {"link_stem": "Kelvin", "forms": ["kelvin"]},
+            {"link_stem": "Span", "forms": ["span"]},
+            {"link_stem": "DoubleS", "forms": ["ss"]},
+            {"link_stem": "Item", "forms": ["item"]},
+        ],
+        digest(article),
+    )
+
+    by_stem = {item["link_stem"]: item["status"] for item in result["results"]}
+    assert by_stem == {
+        "Index": "linked",
+        "Input": "linked",
+        "Kelvin": "linked",
+        "Span": "linked",
+        "DoubleS": "not_found",
+        "Item": "linked",
+    }
+    updated = article.read_text(encoding="utf-8")
+    assert "[[Index|\u0130ndex]]" in updated
+    assert "[[Input|\u0131nput]]" in updated
+    assert "[[Kelvin|\u212aelvin]]" in updated
+    assert "[[Span|\u017fpan]]" in updated
+    assert "[[Item|\u0130tem]]" in updated
+    assert "sharp \u00df and code `\u00df`" in updated

@@ -99,6 +99,9 @@ def test_run_pipeline_emits_manifest_raw_decisions_and_lightweight_bundle(tmp_pa
     assert source_manifest["coverage"]["text_truncated"] is False
     assert source_manifest["source_sha256"] == hashlib.sha256(pdf_path.read_bytes()).hexdigest()
     assert source_manifest["identity_contract"]["identity_verdict"] == "accepted"
+    assert source_manifest["caption_anchors"]["schema_version"] == 1
+    assert set(source_manifest["caption_anchors"]["by_page"]) == {"2", "3"}
+    assert "caption_anchors" not in bundle["source_manifest"]
     assert any(section["section_id"] == "sec:method" for section in source_manifest["sections"])
     assert evidence["summary"]["source_corpus_used"] is True
     assert figures["output_language"] == "zh-CN"
@@ -314,6 +317,9 @@ def test_run_pipeline_does_not_materialize_before_final_save(
         (workdir / "paper_source_manifest.json").resolve()
     )
     assets_call = calls[6]
+    assert assets_call[assets_call.index("--source-manifest") + 1] == str(
+        (workdir / "paper_source_manifest.json").resolve()
+    )
     assert assets_call[assets_call.index("--assets-dir") + 1] == str(
         (workdir / "paper_assets").resolve()
     )

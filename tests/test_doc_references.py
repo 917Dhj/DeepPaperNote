@@ -5,7 +5,10 @@ These checks test what the docs point at, not how they are worded.
 
 from __future__ import annotations
 
+import argparse
 import functools
+import importlib
+import inspect
 import json
 import re
 import subprocess
@@ -67,8 +70,64 @@ def code_snippets(text: str) -> list[str]:
     return [snippet for snippet in snippets if snippet.strip()]
 
 
+def _in_process_help(script: str, subcommand: str = "") -> str | None:
+    """Inspect a script's argparse builder in-process when available, avoiding subprocesses."""
+    try:
+        module = importlib.import_module(Path(script).stem)
+    except Exception:
+        return None
+    if subcommand:
+        sub_builder = getattr(module, f"{subcommand}_parser", None)
+        if callable(sub_builder):
+            try:
+                sub_parser = sub_builder()
+            except TypeError:
+                sub_parser = None
+            if isinstance(sub_parser, argparse.ArgumentParser):
+                return sub_parser.format_help()
+    builder = getattr(module, "parser", None) or getattr(module, "build_parser", None)
+    if not callable(builder):
+        return None
+    if subcommand:
+        positional = [
+            param
+            for param in inspect.signature(builder).parameters.values()
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if positional:
+            phases = getattr(module, "PHASES", None)
+            if phases is None or subcommand in phases:
+                try:
+                    built = builder(subcommand)
+                except TypeError:
+                    built = None
+                if isinstance(built, argparse.ArgumentParser):
+                    return built.format_help()
+        try:
+            built = builder()
+        except TypeError:
+            return None
+        if isinstance(built, argparse.ArgumentParser):
+            for action in built._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    sub_parser = action.choices.get(subcommand)
+                    if isinstance(sub_parser, argparse.ArgumentParser):
+                        return sub_parser.format_help()
+        return None
+    try:
+        built = builder()
+    except TypeError:
+        return None
+    if isinstance(built, argparse.ArgumentParser):
+        return built.format_help()
+    return None
+
+
 @functools.cache
 def help_text(script: str, subcommand: str = "") -> str:
+    in_process = _in_process_help(script, subcommand)
+    if in_process is not None:
+        return in_process
     command = [sys.executable, str(SCRIPTS_DIR / script)]
     if subcommand:
         result = subprocess.run([*command, subcommand, "--help"], capture_output=True, text=True)
@@ -121,6 +180,8 @@ def missing_options(text: str) -> list[str]:
     missing = set()
     for snippet in code_snippets(text):
         options = OPTION_RE.findall(snippet)
+        if not options:
+            continue
         scripts = SCRIPT_RE.findall(snippet)
         if len(scripts) == 1 and (SCRIPTS_DIR / scripts[0]).is_file():
             subcommand = SUBCOMMAND_RE.search(snippet)
@@ -263,3 +324,11 @@ def test_rubric_paper_type_table_lists_every_type() -> None:
     rows = re.findall(r"^\| `([a-z_]+)` \|", section, re.MULTILINE)
     assert rows[0] == "paper_type"
     assert rows[1:] == list(TYPE_KEYS)
+
+
+def test_in_process_help_covers_parsers_and_falls_back_cleanly() -> None:
+    assert "--output" in (_in_process_help("lint_note.py") or "")
+    assert "--decisions" in (_in_process_help("plan_figure_table_decisions.py", "review") or "")
+    assert "--admission" in (_in_process_help("run_pipeline.py", "prepare") or "")
+    assert _in_process_help("run_state.py", "status") is None
+    assert "--workdir" in help_text("run_state.py", "status")
